@@ -235,6 +235,7 @@ test('ahead and full notices preserve labels and include reset and model advice'
     }
   }
   expect(textBuilders.limitNotice({ ...limit, fallback: 'opus' }).includes('uses less')).toBe(false)
+  expect(textBuilders.limitNotice({ ...limit, state: 'ahead', fallback: 'opus' }).includes(' Crossfeed can hand eligible unpinned Agent calls to Codex or use opus for supported Claude spawns that inherit Fable. The ahead-limit rewrite preserves explicit model requests for this family. Tell the user once')).toBe(true)
   const disabled = textBuilders.limitNotice({ ...limit, fallback: '' })
   expect(disabled.includes('run on .')).toBe(false)
   expect(disabled.includes('/model ')).toBe(false)
@@ -250,14 +251,14 @@ test('limit stretch reminders work without a five-hour reading', async () => {
 
 test('limitLines describes pace, state, age and routing', async () => {
   expect(textBuilders.limitLines([{ ...limit, ageSeconds: 40, subagents: 'hand off or run on opus' }])).toEqual([
-    'Fable weekly: 62% used, even pace 33%, ahead, read 40 seconds ago; subagents on fable: hand off or run on opus',
+    'Fable weekly: 62% used, even pace 33%, ahead, read 40 seconds ago; possible handling for general-purpose subagents inheriting fable: hand off or run on opus',
   ])
   expect(textBuilders.limitLines([{ ...limit, line: undefined, ageSeconds: 0, subagents: 'unchanged' }])[0]?.includes('even pace unknown')).toBe(true)
 })
 
 test('limitLines names subagents by model family, not by bucket label', async () => {
   const [line] = textBuilders.limitLines([{ label: 'Sonnet only', family: 'sonnet', percent: 85, line: 34, state: 'ahead', ageSeconds: 18, subagents: 'run on opus' }])
-  expect(line?.endsWith('subagents on sonnet: run on opus')).toBe(true)
+  expect(line?.endsWith('possible handling for general-purpose subagents inheriting sonnet: run on opus')).toBe(true)
 })
 
 test('premiumFallback defaults only non-string inputs', async () => {

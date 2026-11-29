@@ -22,9 +22,9 @@ faster. The aim is fewer and later lockouts.
   for, how fast Claude's limits are filling and how much Codex quota is
   left.
 - **Moves work off a scarce model.** While a model's weekly limit is ahead
-  of an even pace, research and review that would use it can go to Codex,
-  and subagents that only inherit it from your main loop can run on a
-  cheaper Claude model.
+  of pace, eligible research and review calls without an explicit model pin
+  can go to Codex. Subagents that inherit the scarce model can also run on
+  a cheaper Claude model.
 - **Keeps you in one conversation.** A hand-off refuses the subagent call
   and gives Claude one command that runs the same brief on Codex; Claude is
   told to check what comes back.

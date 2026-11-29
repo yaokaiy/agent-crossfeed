@@ -230,9 +230,9 @@ export function limitNotice(a: LimitFact & { fallback: string }): string {
   }
   const pace = a.line === undefined ? 'ahead of pace' : `an even pace would be ${Math.round(a.line)}%`
   const tell = advisor ? ` Tell the user once that /model ${a.fallback} with /advisor ${advisor} keeps ${a.label} for key decisions.` : ''
-  return `crossfeed: ${a.label} weekly ${Math.round(a.percent)}% used; ${pace}${reset ? ` (resets ${reset})` : ''}. Keep planning, decisions and review here; hand self-contained execution to Codex.${a.fallback ? ` Subagents now go to Codex or run on ${a.fallback}.${tell}` : ' Subagents that stay on Claude keep their model.'}`
+  return `crossfeed: ${a.label} weekly ${Math.round(a.percent)}% used; ${pace}${reset ? ` (resets ${reset})` : ''}. Keep planning, decisions and review here; hand self-contained execution to Codex.${a.fallback ? ` Crossfeed can hand eligible unpinned Agent calls to Codex or use ${a.fallback} for supported Claude spawns that inherit ${a.label}. The ahead-limit rewrite preserves explicit model requests for this family.${tell}` : ' Subagents that stay on Claude keep their model.'}`
 }
 
 export function limitLines(views: { label: string; family?: string; percent: number; line?: number; state: BucketState; ageSeconds: number; subagents: string }[]): string[] {
-  return views.map(view => `${view.label} weekly: ${Math.round(view.percent)}% used, even pace ${view.line === undefined ? 'unknown' : Math.round(view.line) + '%'}, ${view.state}, read ${Math.round(view.ageSeconds)} seconds ago; subagents on ${view.family ?? view.label.toLowerCase()}: ${view.subagents}`)
+  return views.map(view => `${view.label} weekly: ${Math.round(view.percent)}% used, even pace ${view.line === undefined ? 'unknown' : Math.round(view.line) + '%'}, ${view.state}, read ${Math.round(view.ageSeconds)} seconds ago; possible handling for general-purpose subagents inheriting ${view.family ?? view.label.toLowerCase()}: ${view.subagents}`)
 }

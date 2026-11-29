@@ -24,6 +24,8 @@ export function eligible(call: AgentCall, config: Config): { ok: boolean; reason
     return { ok: false, reason: `type ${call.subagent_type} keeps its own setup` }
   }
   if (call.model === 'haiku') return { ok: false, reason: 'haiku is already cheap' }
+  // A juror or skill test can require the named model, so keep its Agent call on Claude.
+  if (call.model && call.model !== 'inherit') return { ok: false, reason: `the call names model ${call.model}` }
   if (call.isolation === 'remote') return { ok: false, reason: 'remote isolation stays on Claude' }
   if (call.name !== undefined) return { ok: false, reason: 'a named agent expects follow-up messages' }
   if (/mcp__|claude-in-chrome|computer-use|Claude_Browser|AskUserQuestion|SendMessage|\bArtifact tool\b|\bscreenshot/i.test(call.prompt)) {

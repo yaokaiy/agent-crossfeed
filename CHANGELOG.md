@@ -29,6 +29,17 @@ All notable changes to this project are recorded here. The format follows
   dispatcher, install notes and stored data to
   [`docs/reference.md`](docs/reference.md).
 
+### Fixed
+
+- A main-loop `Agent` call that names a model now stays on Claude.
+  Previously an otherwise eligible call naming Fable, Opus or Sonnet could
+  be refused and given a Codex command, even when the task needed that
+  model. For ordinary Agent hand-offs, the main loop's model limit can
+  trigger routing when the call leaves `model` unset or supplies an empty
+  value or `inherit`. A full family limit can still trigger the existing
+  `premiumFallback` rewrite for an eligible Claude spawn. Marked workflow
+  stages keep their own routing rules.
+
 ## 0.5.1 - 2026-11-28
 
 ### Added

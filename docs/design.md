@@ -80,7 +80,10 @@ A call can be redirected only when all of these hold:
 - its `subagent_type` is absent or in the `eligibleTypes` option (default
   `general-purpose`, `claude`). Other agent types carry their own system
   prompt, tool limits or MCP servers, which a brief does not carry to Codex;
-- its `model` is not `haiku` (already cheap and fast);
+- its `model` is absent, empty or `inherit`. A call that names a model
+  stays on Claude, since the model is often the point of the call (a juror
+  or a skill test on that model). If that model's family is full, the
+  fallback rewrite in section 5 still applies;
 - it is not `isolation: "remote"` and has no `name` (a named agent expects
   follow-up messages);
 - its brief does not contain `mcp__`, `claude-in-chrome`, `computer-use`,
@@ -280,11 +283,11 @@ that family, or names none and the main loop runs on that family.
 
 **Effects while a family is `ahead` or `full`:**
 
-- A subagent call that would run on it is decided with `P` taken as at
-  least 0.3, so tier B goes to Codex when `g > 0`; tier A keeps its own
-  rule. Only the call's family limit can stand in for a missing 5-hour
-  reading. The all-models week and Codex surplus still need that reading
-  to move a subagent call.
+- An eligible subagent call that would run on it, which is one that names
+  no model (section 1), is decided with `P` taken as at least 0.3, so tier
+  B goes to Codex when `g > 0`; tier A keeps its own rule. Only the call's
+  family limit can stand in for a missing 5-hour reading. The all-models
+  week and Codex surplus still need that reading to move a subagent call.
 - A subagent that still starts on Claude runs on the `premiumFallback`
   model (default `opus`; empty turns this off) when its type is
   `general-purpose`, `claude`, or `workflow-subagent`, it is not a fork, and

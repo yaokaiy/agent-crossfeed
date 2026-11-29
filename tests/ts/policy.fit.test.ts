@@ -177,10 +177,18 @@ test('eligible rejects calls that depend on Claude setup', async () => {
     [{ subagent_type: 'fork' }, 'type fork keeps its own setup'],
     [{ subagent_type: '' }, 'type  keeps its own setup'],
     [{ model: 'haiku' }, 'haiku is already cheap'],
+    [{ model: 'fable' }, 'the call names model fable'],
+    [{ model: 'opus' }, 'the call names model opus'],
+    [{ model: 'sonnet' }, 'the call names model sonnet'],
+    [{ model: 'claude-fable-5-2' }, 'the call names model claude-fable-5-2'],
+    [{ subagent_type: 'Explore', model: 'fable' }, 'type Explore keeps its own setup'],
     [{ name: 'x' }, 'a named agent expects follow-up messages'],
   ]
   for (const [fields, reason] of cases) {
     expect(eligible({ prompt: implementation, ...fields }, DEFAULTS)).toEqual({ ok: false, reason })
+  }
+  for (const model of ['inherit', '']) {
+    expect(eligible({ prompt: implementation, model }, DEFAULTS)).toEqual({ ok: true, reason: 'self-contained agent call' })
   }
   expect(eligible({ prompt: implementation, isolation: 'remote' }, DEFAULTS).ok).toBe(false)
 })

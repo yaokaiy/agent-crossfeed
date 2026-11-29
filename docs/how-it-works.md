@@ -84,10 +84,12 @@ For each subagent call from the main loop crossfeed asks four questions.
 4. **Model limits.** Is a model's own weekly limit going too fast?
    crossfeed reads these limits from Claude Code's `/usage` (no model call)
    every 10 minutes or so while you work. A limit counts as ahead when its
-   use is 5 points past an even pace for the week, or at 80%. Then a
-   subagent call that would run on that model is decided as if pressure
-   were 0.3, so tier B work goes to Codex. A `general-purpose`, `claude`, or
-   `workflow-subagent` agent that is not a fork, stays on Claude and inherits
+   use is 5 points past an even pace for the week, or at 80%. Then an
+   eligible call whose `model` is omitted, empty or `inherit` is checked
+   against the main loop's model, and an ahead or full limit raises its
+   pressure to at least 0.3, so tier B work goes to Codex when Codex has
+   headroom. A call that names a model stays on Claude.
+   A `general-purpose`, `claude`, or `workflow-subagent` agent that is not a fork, stays on Claude and inherits
    its model is started on `premiumFallback` (Opus by default) when the
    fallback family is cheaper and its own limit is neither ahead nor full.
    Claude Code can keep the original model, for example for a resumed agent. Once the limit is used up, the
@@ -113,10 +115,10 @@ ahead or used up. Weekly signals or `always` can still prompt main-loop
 hand-offs with enough headroom. `/crossfeed status` names the reason.
 By default a call is considered when it names no
 agent type or one of the general-purpose types (the `eligibleTypes`
-option). Other agent types, calls pinned to the `haiku` model, named or
-remote agents, calls made by a subagent itself, and briefs that mention
-browser tools or other Claude-only tools crossfeed recognises stay on
-Claude.
+option). Other agent types, calls that name a model (an empty `model` or
+`inherit` counts as none), named or remote agents, calls made by a
+subagent itself, and briefs that mention browser tools or other
+Claude-only tools crossfeed recognises stay on Claude.
 
 **In the main loop**, hand-offs are on when pressure reaches 0.3 with a
 5-hour reading, the main model's week or the all-models week is ahead or

@@ -438,7 +438,11 @@ test('a tier B call on an ahead model is handed off at low pressure, including b
     expect(core.route(B, BASE)).toBe(undefined)
     expect(core.lastDecision().includes('pressure is low')).toBe(true)
   }
-  expect(limitCore(62, 'opus').route({ ...B, model: 'Fable 5.2' }, BASE)?.tier).toBe('B')
+  // The main loop's display name counts; a call that names the model stays on Claude.
+  expect(limitCore(62, 'Fable 5.2').route(B, BASE)?.cause).toBe('limit')
+  const named = limitCore(62, 'opus')
+  expect(named.route({ ...B, model: 'Fable 5.2' }, BASE)).toBe(undefined)
+  expect(named.lastRecord()?.reason).toBe('the call names model Fable 5.2')
   expect(limitCore().route({ ...B, model: 'opus' }, BASE)).toBe(undefined)
 })
 
@@ -510,10 +514,10 @@ test('bucketLockout is separate from five-hour pressure and deduplicates bucket 
 test('limit status and description show state, fallback routing and bounded probe problems', async () => {
   const core = limitCore()
   expect(core.status(BASE).includes('fable wk 62% ahead')).toBe(true)
-  expect(core.describe(BASE).includes('subagents on fable: hand off or run on opus')).toBe(true)
+  expect(core.describe(BASE).includes('possible handling for general-purpose subagents inheriting fable: hand off or run on opus')).toBe(true)
   expect(core.describe(BASE).includes('usage reading age: 0 seconds')).toBe(true)
   core.setCodex(undefined)
-  expect(core.describe(BASE).includes('subagents on fable: run on opus')).toBe(true)
+  expect(core.describe(BASE).includes('possible handling for general-purpose subagents inheriting fable: run on opus')).toBe(true)
   core.setUsage(undefined, 'broken\r\n检查', BASE)
   expect(core.spawnModel(SPAWN, BASE)).toBe(undefined)
   expect(core.takeNotices()).toEqual([])
@@ -608,7 +612,7 @@ for (const [family, percent, opusPercent, fallback] of [
     expect(notes.length).toBe(1)
     const note = notes[0]!.text
     expect(note.includes('/model')).toBe(fallback)
-    expect(note.includes('run on opus')).toBe(fallback)
+    expect(note.includes('use opus for supported Claude spawns')).toBe(fallback)
     if (fallback) {
       expect(note.includes('/model opus')).toBe(true)
       expect(note.includes('/advisor fable')).toBe(true)
@@ -810,24 +814,26 @@ test('an Opus call snapshots both weeks, their reasons and the combined notice',
 
 test('only an auto tier B hand-off changed by a floor records its first applicable cause', async () => {
   const core = balanceCore()
-  const fable = { ...B, model: 'fable' }
+  // A call that names no model runs on the main loop's model: switch it to reach the ahead Fable family.
+  const fable = (): typeof B => { core.setMainModel('claude-fable-5-2', BALANCE_TIME); return B }
+  const opus = (): typeof B => { core.setMainModel('opus', BALANCE_TIME); return B }
   core.setUsage({ buckets: [{ label: 'Fable', family: 'fable', usedPercent: 90 }], readAt: BALANCE_TIME }, undefined, BALANCE_TIME)
-  expect(core.route(fable, BALANCE_TIME)?.cause).toBe('limit')
-  expect(core.route(A, BALANCE_TIME)?.tier).toBe('A')
+  expect(core.route(fable(), BALANCE_TIME)?.cause).toBe('limit')
+  expect(core.route((opus(), A), BALANCE_TIME)?.tier).toBe('A')
   expect(core.lastRecord()?.cause).toBe(null)
   core.setMode('always')
-  expect(core.route(fable, BALANCE_TIME)?.tier).toBe('B')
+  expect(core.route(fable(), BALANCE_TIME)?.tier).toBe('B')
   expect(core.lastRecord()?.cause).toBe(null)
   core.setMode('auto')
   core.measure({ sevenDay: accountWeek }, BALANCE_TIME)
   for (let i = 0; i < 2; i++) {
-    expect(core.route(B, BALANCE_TIME)).toBe(undefined)
+    expect(core.route(opus(), BALANCE_TIME)).toBe(undefined)
     expect(core.lastRecord()?.reason).toBe('no Claude reading yet')
   }
   // Burst pressure cannot open the missing five-hour gate, but the family limit can.
-  expect(core.route(fable, BALANCE_TIME)?.cause).toBe('limit')
+  expect(core.route(fable(), BALANCE_TIME)?.cause).toBe('limit')
   core.measure({ fiveHour: { percentUsed: 5 }, sevenDay: accountWeek }, BALANCE_TIME)
-  expect(core.route(fable, BALANCE_TIME)?.tier).toBe('B')
+  expect(core.route(fable(), BALANCE_TIME)?.tier).toBe('B')
   expect(core.lastRecord()?.cause).toBe(null)
   expect(core.lastRecord()?.burst).toBe(2)
 })
@@ -853,6 +859,25 @@ test('Codex surplus uses the exact 15-point and half-headroom boundaries before 
     expect(core.route(B, BASE)?.cause).toBe(active ? 'codex-surplus' : undefined)
     expect(core.takeNotices(BASE).length).toBe(active ? 1 : 0)
     expect(core.describe(BASE).includes('hand-offs: on (codex-surplus)')).toBe(active)
+  }
+})
+
+test('a call that names its model stays on Claude while an unpinned call takes the surplus', async () => {
+  // 2026-11-28 21:52 UTC: Codex weekly 92% used, 3 h 34 min 18 s before the reset, a 5.9-point surplus.
+  const reading = { readAt: BASE, limitReached: false, windows: [{ minutes: 10080, usedPercent: 92, resetsAt: BASE + 214.3 * MINUTE }] }
+  for (const model of ['fable', 'opus', 'sonnet', 'Fable 5.2']) {
+    const core = decisionCore()
+    core.setCodex(reading)
+    const call = { ...B, subagent_type: 'general-purpose', model }
+    expect(core.route(call, BASE)).toBe(undefined)
+    expect(core.lastRecord()).toMatchObject({ eligible: false, handed_off: false, model, reason: `the call names model ${model}` })
+    expect(core.lastDecision()).toBe(`last subagent call: stayed on Claude (the call names model ${model})`)
+    expect(core.needsCodex(call)).toBe(false)
+  }
+  for (const model of [undefined, 'inherit', '']) {
+    const core = decisionCore()
+    core.setCodex(reading)
+    expect(core.route({ ...B, ...(model === undefined ? {} : { model }) }, BASE)?.cause).toBe('codex-surplus')
   }
 })
 
