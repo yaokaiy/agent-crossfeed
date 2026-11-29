@@ -128,7 +128,7 @@ Use `/crossfeed status` to check routing, `/crossfeed report` for the past seven
 
 ## Status and limits
 
-Version 0.5.1 is an early release.
+Version 0.5.2 is an early release.
 
 - Hand-offs aim to make lockouts rarer and later. A before and after count
   is not in yet (see [Measured so far](docs/how-it-works.md#measured-so-far)), and what the

@@ -4,24 +4,17 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.5.2 - 2026-11-29
 
 ### Changed
 
-- The Codex stop now depends on the time left before Codex's reset. A long
-  window's stop starts at `codexStopPercent` (85 by default) and rises to
-  100% at reset, allowing more work to use the remaining quota.
-  Previously, the stop stayed at the configured percentage throughout the
-  window. This applies to routing and to the `run` launch check.
-- The Codex surplus is measured against an even pace that reaches 100% at
-  the reset rather than the stop. It can trigger hand-offs, with headroom
-  of at least 0.5, from 15 points or `codexStopPercent` times the fraction
-  of the window left, halved, whichever is less. With enough headroom, a
-  delivered on notice is withdrawn once the other hand-off reasons have
-  cleared, the Claude week is back on pace and the surplus falls strictly
-  below two thirds of its activation threshold. Decision records store the
-  new surplus value.
-
+- For Codex windows longer than six hours, routing and `run` now treat
+  `codexStopPercent` (85 by default) as the initial stop. When Codex reports
+  a reset time, the stop rises toward 100% as the reset approaches. Without
+  a reset time, it stays at the configured percentage.
+- Crossfeed now measures spare Codex quota against an even pace to 100%
+  usage at reset. As the reset approaches, a smaller surplus can trigger
+  hand-offs. New routing decisions record the revised surplus.
 - The README is now a short landing page. The routing rules, background-work
   protection, measurements, limits and research moved to
   [`docs/how-it-works.md`](docs/how-it-works.md), workflow stages to
@@ -31,14 +24,10 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
-- A main-loop `Agent` call that names a model now stays on Claude.
-  Previously an otherwise eligible call naming Fable, Opus or Sonnet could
-  be refused and given a Codex command, even when the task needed that
-  model. For ordinary Agent hand-offs, the main loop's model limit can
-  trigger routing when the call leaves `model` unset or supplies an empty
-  value or `inherit`. A full family limit can still trigger the existing
-  `premiumFallback` rewrite for an eligible Claude spawn. Marked workflow
-  stages keep their own routing rules.
+- Crossfeed no longer redirects ordinary main-loop `Agent` calls that
+  request a specific model to Codex. If the requested Claude model family
+  reaches its weekly limit, an eligible spawn can still use
+  `premiumFallback`. Marked workflow stages keep their own routing rules.
 
 ## 0.5.1 - 2026-11-28
 
