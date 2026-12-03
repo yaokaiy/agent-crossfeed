@@ -27,75 +27,25 @@ the other side's tank so that neither runs dry first.
 flowchart TD
     S(["Claude wants to<br/>start a subagent"]) --> F{{"Task fit<br/>(keyword rules)"}}
     F -- "C: design, UX, naming" --> CL["Stays on Claude"]
-    F -- "A: implementation with<br/>a check command" --> H{{"Plenty of Codex<br/>headroom left?"}}
-    F -- "B: research, review,<br/>everything else" --> P{{"High pressure, a burst,<br/>the all-models week ahead,<br/>or a Codex surplus?"}}
-    H -- "yes" --> CX["Handed off to<br/>the Codex CLI"]
+    F -- "A: implementation with a check" --> H{{"Codex has headroom?"}}
+    F -- "B: other eligible work" --> H
+    H -- "yes" --> CX["Handed off to the Codex CLI"]
     H -- "no" --> CL
-    P -- "yes, and Codex has room" --> CX
-    P -- "no" --> CL
     CX --> R(["Claude is told to<br/>check the result"])
 ```
 
-The default `auto` mode, for calls Codex can take, while both quotas can be
-read. Pressure is a value crossfeed raises while Claude's window is on pace
-to fill. [How it routes](#how-it-routes) has the numbers.
-
 ## How it routes
 
-For each subagent call from the main loop crossfeed asks three questions.
+In `auto`, crossfeed hands off eligible tier A and B calls whenever Codex has positive
+headroom. Tier A requires implementation work with a recognised check command.
+“Run pytest and fix the failing test” qualifies. Research, review and other eligible work
+fall in tier B. Design and front-end judgment keywords select tier C and keep the call on Claude.
 
-1. **Fit.** What kind of task is this? The answer comes from keyword rules
-   on the call's description and brief.
+Codex windows of six hours or less stop hand-offs at 90% usage. For a longer window
+the stop rises from `codexStopPercent` (default 85%) to 100% as the reset approaches.
+Without a reset time, the configured percentage applies. Crossfeed uses the tightest
+current window. A missing or stale Codex reading keeps the call on Claude.
 
-   | Tier | Work | Handed to Codex in `auto` |
-   | --- | --- | --- |
-   | A | a brief that names a check command (`pytest`, `npm test`, `cargo test` and similar) and reads as implementation work: implement, refactor, migrate, fix failing tests, reproduce, triage logs | at headroom of at least one half |
-   | B | everything else that is eligible: research, reading code, review, implementation without a recognised check command | at pressure of at least 0.3, including the weekly and burst rules below, with any positive headroom |
-   | C | briefs under 100 characters, and calls whose description or opening lines contain design, architecture, UX, front-end, naming or brainstorming keywords | never |
-
-2. **Pressure.** How fast is Claude's 5-hour window filling? crossfeed
-   forecasts where the window will end at the current pace. It raises a
-   pressure value in small steps while that forecast is above 95% and lowers
-   it when the forecast is below 80%. Tier B work moves once pressure
-   reaches 0.3. Claude's all-models week can also move tier B. The week is
-   ahead at 5 percentage points or more above the fraction of the week
-   elapsed, or at 90% used, and full at 100%. For example, 55% used
-   halfway through the week is ahead. This rule needs a known future reset.
-
-3. **Headroom.** How much Codex quota is left before the reset? A
-   headroom value falls from 1 to 0 over the last 10 to 20 points before
-   Codex's weekly stop. The stop leaves room for your own Codex work, and
-   that room shrinks as the reset gets closer: with the default
-   `codexStopPercent` of 85 the stop is 85% when the week starts, 92.5%
-   halfway and 100% at the reset, so quota that would expire unused can
-   still be handed off. A short window of 6 hours or less gives zero
-   headroom at 90%. In `auto`, tier A needs headroom of at least one half
-   and tier B needs positive headroom. A job that is already running is
-   not stopped. Windows that have reset do not count. On the longest
-   window over 6 hours, crossfeed also checks the surplus against an even
-   pace that reaches 100% at the reset. Halfway through the week, 25% used
-   leaves a surplus of 25 points (50 minus 25). A surplus can move tier B
-   even at low pressure when headroom is at least one half and the surplus
-   reaches the smaller of 15 points and half of `codexStopPercent`
-   multiplied by the fraction of the window remaining. With 21 hours left
-   in a seven-day window and the default setting of 85, the threshold is
-   about 5.3 points.
-
-Crossfeed also reads model-specific weekly limits from Claude Code's
-`/usage` about every ten minutes. When the main model is five points
-ahead of even pace, has used at least 80%, or is full, the coordinator
-gets a reminder to hand off execution if the main-loop gates are open.
-
-The forecast cannot see subagents that have just started, so two more
-rules apply. Once two calls that could have been handed off (tier A or B)
-have stayed on Claude within 10 minutes, further tier B calls in that time
-go to Codex too, while it has headroom. And a window that begins within two
-hours of a locked window's reset starts with pressure already raised; that
-start counts for the window's first 30 minutes.
-
-Subagent hand-offs require both known Codex headroom and a Claude
-five-hour reading. Weekly signals or `always` can still prompt main-loop
-hand-offs with enough headroom. `/crossfeed status` names the reason.
 By default a call is considered when it names no
 agent type or one of the general-purpose types (the `eligibleTypes`
 option). Other agent types, calls that name a model (an empty `model` or
@@ -103,38 +53,20 @@ option). Other agent types, calls that name a model (an empty `model` or
 subagent itself, and briefs that mention browser tools or other
 Claude-only tools crossfeed recognises stay on Claude.
 
-**In the main loop**, hand-offs are on when pressure reaches 0.3 with a
-5-hour reading, the main model's week or the all-models week is ahead or
-full, the Codex surplus is active, or the mode is `always`. Each needs
-headroom of at least one half. Mode `off` disables steering. At 90% of
-Claude's 5-hour window the reserve takes precedence over every hand-off
-notice. Claude is asked to finish the current step, keep a hand-off note
-and start no new autonomous work. Subagent calls still use the rules above.
+Claude’s five-hour pace and model-specific weekly usage inform notices. When the
+main model runs ahead of pace or pressure reaches 0.3, crossfeed can remind Claude
+to hand off checkable work. These reminders require headroom of at least one half.
+At 90% of Claude’s five-hour window, the reserve notice asks Claude to finish the
+current step and leave a hand-off note. Mode `off` pauses steering.
 
-An all-models week ahead or full, an active surplus, or `always` triggers
-a balance notice saying “hand-offs are on.” Before the first command of
-each task, Claude is asked to hand Codex execution with a result it can
-check, such as fixing failing tests or running three dependent shell steps.
-Conversation, design decisions, Claude-only tools and edits under about
-20 lines stay with Claude. For each ordinary user prompt, the first
-counted main-loop call at or beyond `stretchCalls` while hand-offs are on
-gives a reminder with the reasons and a `run --kind task` command.
+A routine tier A hand-off uses Sol with high effort. A routine tier B hand-off uses
+Astra with high effort. Mark a fresh launch `--stakes important` for work the owner
+calls important, publication, or work that is hard to undo. Important execution uses
+Astra with high effort, and important judgment uses Astra with xhigh effort.
 
-After an on notice, known headroom below one half triggers “hand-offs are
-off.” With enough headroom, that notice waits until no reason holds, the
-Claude week is on pace and less than 2 points above the even-pace line,
-and the Codex surplus is below two thirds of the points it turns on at.
-Missing readings alone do not
-trigger it. The off notice asks Claude to do execution itself unless a
-subagent call is refused.
-
-When weekly usage tips a tier B decision, the refusal gives the figures
-from that decision. For example, a command with `--cause codex-surplus`
-can have this explanation:
-
-```
-Why: tier B; Codex weekly 40% used, 52 points under an even pace to its reset.
-```
+For an acceptance review, supply `--kind review --artifact ID`. Resume the reviewer’s
+thread for up to two checks on fixes. A further review requires the owner’s words
+in `--owner-ok`. The receipt reports the latest successful review.
 
 The exact rules and formulas are in [design.md](design.md).
 
@@ -163,7 +95,7 @@ result or ordinary prompt. Mode `off` disables this protection.
   reason in one line.
   `/crossfeed status` shows the readings, the pressure, what would be
   handed off now, and why the last call was or was not.
-- Notices about pressure, weekly balance and the 5-hour reserve, and at
+- Notices about pressure, model limits and the 5-hour reserve, and at
   most one stretch reminder per ordinary user prompt when a counted call
   reaches or passes `stretchCalls` while hand-offs are on.
 - Model-specific weekly usage, pace and state in status.
@@ -181,9 +113,8 @@ result or ordinary prompt. Mode `off` disables this protection.
 
 ## Measured so far
 
-The first five rows come from one heavy user's Claude Code logs. "Routable"
-means a subagent call crossfeed would consider: a general-purpose call with
-a brief of 100 characters or more. The last three rows come from building
+The first five rows come from one heavy user's Claude Code logs. That measurement counted
+general-purpose calls with briefs of at least 100 characters as routable. The last three rows come from building
 crossfeed itself, where implementation jobs were given to Codex by hand
 with the same kind of brief and check the plugin uses.
 
@@ -201,21 +132,17 @@ with the same kind of brief and check the plugin uses.
 Usage shares are estimates: tokens are weighted by API price ratios,
 because the subscription's own weighting is not published. Nothing was
 handed off during the fastest burn: version 0.1.0 could not find Codex in
-that session. Version 0.1.1 fixed that and added the rule for bursts. A
+that session. Version 0.1.1 fixed that. A
 before and after count of lockouts needs more weeks of use and is not in
 yet.
 
 ## Limits
 
 - Astra's weight in the Codex weekly allowance and how often Claude
-  follows the start-of-task rule have yet to be measured. The 5-point
-  all-models pace threshold, the 15-point surplus and its smaller
-  threshold near the reset, the Codex reserve that shrinks with the time
-  left, the 85% shed line and the 15-minute pace line are judgment calls.
+  follows the start-of-task rule have yet to be measured. The reserve that shrinks as the reset approaches, the 85% shed line and the 15-minute pace line are judgment calls.
 - Concurrent launches can each pass the guard on the same quota reading.
 - Switching to or from `off` changes the next composed prompt and may
-  cause a cache miss. The static instructions are present in `auto` and
-  `always`.
+  cause a cache miss. The static instructions are present in `auto`.
 
 - Hand-offs aim to make lockouts rarer and later. A before and after count
   is not in yet (see [Measured so far](#measured-so-far)), and what the
@@ -224,9 +151,6 @@ yet.
   practitioner's routing rules, not by your tasks. They will misfile some
   briefs. `/crossfeed report` shows check results per tier so you can see
   whether they hold for you.
-- Subagent calls are counted per session. Subagents started from two
-  sessions at once are not seen as one burst, and subagents that are
-  already running cannot be moved.
 - In a very heavy window only part of the usage can move, so a lockout can
   still happen.
 - The breaker acts only on background tasks this conversation registered.
@@ -255,7 +179,7 @@ its own thresholds have not been tuned on measurements yet.
 | Paper | What crossfeed takes from it |
 | --- | --- |
 | Ong et al., [RouteLLM: Learning to Route LLMs with Preference Data](https://arxiv.org/abs/2406.18665) (2024) | Routing is decided per request. "Which model suits this task" is a separate question from "how tight is the budget". |
-| Ding et al., [Hybrid LLM: Cost-Efficient and Quality-Aware Query Routing](https://arxiv.org/abs/2404.14618) (2024) | How much work goes to the other model can be tuned at run time. In crossfeed's default mode that tuning comes from pressure: tier B work moves when pressure, or the burst rule, reaches the threshold. |
+| Ding et al., [Hybrid LLM: Cost-Efficient and Quality-Aware Query Routing](https://arxiv.org/abs/2404.14618) (2024) | How much work goes to the other model can be tuned at run time. Crossfeed checks available Codex headroom at each routing decision. |
 | Chen, Zaharia and Zou, [FrugalGPT: How to Use Large Language Models While Reducing Cost and Improving Performance](https://arxiv.org/abs/2305.05176) (2023) | Choosing the model per query can cut cost at the same quality. Unlike the paper's cascade, crossfeed routes each call once, because a second attempt would spend quota too. |
 | Taberner-Miller, [ParetoBandit: Budget-Paced Adaptive Routing for Non-Stationary LLM Serving](https://arxiv.org/abs/2604.00136) (2026) | Budget pacing as a closed loop. The pressure controller reacts to a forecast of the window in place of a fixed threshold. |
 | Qin et al., [Pathwise-Budgeted LLM Routing: Online Allocation with K-Bit Tail-Cost Learning](https://arxiv.org/abs/2611.05835) (2026) | One expensive task can exhaust what is left of a budget, so the controller's line for "too fast" is a forecast of 95%, which leaves a margin below a full window. |

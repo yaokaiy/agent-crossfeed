@@ -22,25 +22,7 @@ class DecisionTests(CrossfeedCase):
         record, = load_crossfeed().read_ledger()
         self.assertEqual(next(iter(record)), "type")
         self.assertRegex(record["ts"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
-        self.assertEqual(record, dict(decision, type="decision", v=1, ts=record["ts"],
-                                      account_week=None, codex_surplus=None))
-
-    def test_decision_records_balance_readings_and_cause(self):
-        for week, surplus, cause in (
-            (None, None, None),
-            ({"percent": 79, "line": 66.1, "state": "ahead"}, -2.34, "account-week"),
-            ({"percent": 0, "line": 0, "state": "ok"}, 38.52, "codex-surplus"),
-            ({"percent": 100, "line": 99, "state": "full"}, 0, "account-week"),
-            ({"percent": 0, "line": None, "state": "unknown"}, None, None),
-        ):
-            with self.subTest(week=week, surplus=surplus):
-                decision = {"type": "decision", "eligible": True, "handed_off": bool(cause), "cause": cause,
-                            "account_week": week, "codex_surplus": surplus}
-                result = run_crossfeed(["record"], stdin=json.dumps(decision).encode(), env=self.env)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                record = load_crossfeed().read_ledger()[-1]
-                self.assertEqual((record["account_week"], record["codex_surplus"], record["cause"]),
-                                 (week, round(surplus, 1) if surplus is not None else None, cause))
+        self.assertEqual(record, dict(decision, type="decision", v=1, ts=record["ts"]))
 
     def test_decision_accepts_exact_byte_limit(self):
         payload = b'{"type":"decision","eligible":true,"handed_off":true}'.ljust(16384 + len(b'"type":"decision",'))
@@ -64,11 +46,6 @@ class DecisionTests(CrossfeedCase):
             "encoding": prefix + b',"note":"\xff"}',
             "surrogate value": prefix + br',"note":["\ud800"]}',
             "surrogate key": prefix + br',"\ud800":null}',
-            "week type": prefix + b',"account_week":[]}',
-            "week percent": prefix + b',"account_week":{"percent":true,"line":0,"state":"ok"}}',
-            "week state": prefix + b',"account_week":{"percent":0,"line":0,"state":"other"}}',
-            "week line": prefix + b',"account_week":{"percent":0,"line":"0","state":"ok"}}',
-            "surplus type": prefix + b',"codex_surplus":false}',
         }
         for field in ("eligible", "handed_off"):
             decision = {"type": "decision", "eligible": True, "handed_off": False}
@@ -93,16 +70,13 @@ class DecisionTests(CrossfeedCase):
 
 class NudgeTests(CrossfeedCase):
     def test_nudges_accept_utf8_bom_and_the_exact_size_limit(self):
-        for kind, reasons, calls in (("balance-on", ["account-week", "codex-surplus"], None),
-                                     ("balance-off", [], None), ("stretch", ["任意"], 12)):
-            with self.subTest(kind=kind):
-                nudge = {"session": "session-1", "kind": kind, "reasons": reasons, "calls": calls}
-                payload = json.dumps(dict(nudge, type="nudge", v=2, ts="old"), ensure_ascii=False).encode("utf-8-sig")
-                result = run_crossfeed(["record"], stdin=payload.ljust(16384 + len(b'"type":"nudge",')), env=self.env)
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b'{"written": 1, "skipped": 0}\n', b""))
-                record = load_crossfeed().read_ledger()[-1]
-                self.assertEqual(record, dict(nudge, type="nudge", v=1, ts=record["ts"]))
-                self.assertNotEqual(record["ts"], "old")
+        nudge = {"session": "session-1", "kind": "stretch", "reasons": ["任意"], "calls": 12}
+        payload = json.dumps(dict(nudge, type="nudge", v=2, ts="old"), ensure_ascii=False).encode("utf-8-sig")
+        result = run_crossfeed(["record"], stdin=payload.ljust(16384 + len(b'"type":"nudge",')), env=self.env)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b'{"written": 1, "skipped": 0}\n', b""))
+        record = load_crossfeed().read_ledger()[-1]
+        self.assertEqual(record, dict(nudge, type="nudge", v=1, ts=record["ts"]))
+        self.assertNotEqual(record["ts"], "old")
 
     def test_invalid_nudges_leave_existing_ledger_untouched(self):
         ledger = self.home / "ledger.jsonl"

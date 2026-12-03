@@ -317,11 +317,11 @@ test('crossfeed commands describe decisions, switch modes, report and give usage
   expect((await command($, 'status')).text?.includes('tier A calls: handed to Codex')).toBe(true)
   expect(await command($, 'off')).toEqual({ text: 'crossfeed mode: off (this session)' })
   expect(await $.tool.call(AGENT)).toEqual(AGENT_RESULT)
-  expect(await command($, 'always')).toEqual({ text: 'crossfeed mode: always (this session)' })
+  expect(await command($, 'always')).toEqual({ text: 'crossfeed mode: auto (this session)' })
   expect(await command($, 'auto')).toEqual({ text: 'crossfeed mode: auto (this session)' })
   expect(await command($, 'report')).toEqual({ text: 'synthetic report\n' })
   expect(world.processes[world.processes.length - 1]?.argv[3]).toBe('report')
-  expect(await command($, 'unknown')).toEqual({ text: 'usage: /crossfeed [status|report|auto|always|off]' })
+  expect(await command($, 'unknown')).toEqual({ text: 'usage: /crossfeed [status|report|auto|off]' })
 })
 
 test('StopFailure records only corroborated rate limits and converts reset times', async ($, on) => {
@@ -339,7 +339,7 @@ test('StopFailure records only corroborated rate limits and converts reset times
 
 test('quota refreshes after five minutes and converts Codex seconds to milliseconds', async ($, on) => {
   const world = setup(on)
-  world.quota = processResult(JSON.stringify({ ...QUOTA, windows: [{ minutes: 10080, used_percent: 80, resets_at: BASE / 1000 + 7 * 86400 }] }))
+  world.quota = processResult(JSON.stringify({ ...QUOTA, windows: [{ minutes: 10080, used_percent: 86, resets_at: BASE / 1000 + 7 * 86400 }] }))
   await start($)
   await measure($, world, 5)
   expect(await $.tool.call(AGENT)).toEqual(AGENT_RESULT)
@@ -447,13 +447,13 @@ for (const failure of ['reject', 'non-zero', 'relative', 'empty', 'truncated'] a
 }
 
 for (const usage of [[], [{ kind: 'seven_day' as const, percentUsed: 82 }]]) {
-  test(`a disappearing five-hour reading with ${usage.length} remaining windows stops handoffs`, async ($, on) => {
+  test(`a disappearing five-hour reading with ${usage.length} remaining windows still allows handoffs`, async ($, on) => {
     const world = setup(on)
     await start($)
     await measure($, world, 5)
     world.usage = usage
-    expect(await $.tool.call(AGENT)).toEqual(AGENT_RESULT)
-    expect(world.processes.map(call => call.argv[3])).toEqual(['quota', 'lockout'])
+    expect((await $.tool.call(AGENT)).deny?.includes('Claude 5h usage unknown')).toBe(true)
+    expect(world.processes.map(call => call.argv[3])).toEqual(['quota', 'lockout', 'stash'])
   })
 }
 
@@ -468,7 +468,7 @@ test('off mode, Explore, tier C and subagent calls never refresh or stash', asyn
   expect(world.processes.length).toBe(0)
   await command($, 'auto')
   expect(await $.tool.call({ ...AGENT, subagent_type: 'Explore' })).toEqual(AGENT_RESULT)
-  expect(await $.tool.call({ ...AGENT, prompt: 'short brief' })).toEqual(AGENT_RESULT)
+  expect(await $.tool.call({ ...AGENT, prompt: 'Design the API' })).toEqual(AGENT_RESULT)
   expect(await $.tool.call({ ...AGENT, agentId: 'child' })).toEqual(AGENT_RESULT)
   expect(world.processes.length).toBe(0)
 })
@@ -599,8 +599,8 @@ test('each routing decision is logged with the same sentence shown in status', a
     [AGENT, 'handed to Codex (has a check command and is implementation-type work)'],
     [{ ...AGENT, subagent_type: 'Explore' }, 'stayed on Claude (type Explore keeps its own setup)'],
     [{ ...AGENT, agentId: 'child' }, 'stayed on Claude (call belongs to a subagent)'],
-    [{ ...AGENT, prompt: 'short' }, 'stayed on Claude (tier C stays on Claude)'],
-    [{ ...AGENT, description: 'Research', prompt: 'Research the protocol and report with sources. '.repeat(4) }, 'stayed on Claude (pressure is low)'],
+    [{ ...AGENT, prompt: 'Design a UI' }, 'stayed on Claude (tier C stays on Claude)'],
+    [{ ...AGENT, description: 'Research', prompt: 'Research the protocol and report with sources. '.repeat(4) }, 'handed to Codex (no check command)'],
   ] as const) {
     const before = world.logs.length
     await $.tool.call(call)
@@ -700,24 +700,6 @@ test('notices wait through subagent calls and denials, reach main-loop tool once
 
 const RESEARCH = { tool: 'Agent' as const, description: 'Research vendors', prompt: 'Research which vendors support the requested protocol and report with sources. '.repeat(3) }
 
-for (const refused of [true, false]) {
-  test(`two subagent calls the engine ${refused ? 'refused' : 'started'} ${refused ? 'do not' : 'do'} make a burst`, async ($, on) => {
-    const world = setup(on)
-    world.usage = [{ kind: 'five_hour', percentUsed: 2, resetsAt: RESET }]
-    await start($)
-    world.denyAgent = refused
-    for (let i = 0; i < 2; i++) {
-      world.now += 1000
-      expect((await $.tool.call(RESEARCH)).deny).toBe(refused ? 'engine denied' : undefined)
-    }
-    world.denyAgent = false
-    world.now += 1000
-    const third = await $.tool.call(RESEARCH)
-    expect(third.deny?.startsWith('crossfeed:') ?? false).toBe(!refused)
-    expect(world.agents.length).toBe(refused ? 3 : 2)
-  })
-}
-
 test('the status line is redrawn from the readings a subagent call was decided on', async ($, on) => {
   const world = setup(on)
   world.usage = [{ kind: 'five_hour', percentUsed: 2, resetsAt: RESET }]
@@ -785,7 +767,7 @@ test('a status line that cannot be drawn does not block commands, readings or ro
   world.usage = [{ kind: 'five_hour', percentUsed: 2, resetsAt: RESET }]
   await start($)
   world.failStatus = true
-  expect((await command($, 'always')).text).toBe('crossfeed mode: always (this session)')
+  expect((await command($, 'always')).text).toBe('crossfeed mode: auto (this session)')
   await measure($, world, 3)
   expect((await $.tool.call(RESEARCH)).deny?.startsWith('crossfeed:')).toBe(true)
   expect((await command($, 'off')).text).toBe('crossfeed mode: off (this session)')
@@ -870,13 +852,13 @@ test('startup reads Claude usage once alongside Codex quota with the contracted 
   expect(world.processes.filter(p => p.argv[3] === 'quota').length).toBe(1)
   expect(world.statuses[0]?.includes('fable wk 62% ahead')).toBe(true)
   const section = (await $.prompt.compose(COMPOSE)).sections[1]?.text ?? ''
-  expect(section.includes('When a crossfeed notice says hand-offs are on')).toBe(true)
+  expect(section.includes('When a crossfeed notice recommends a hand-off')).toBe(true)
 })
 
 test('a model limit leaves the Agent decision and the spawned model alone', async ($, on) => {
   const world = scarce(on)
   await start($)
-  expect((await $.tool.call(RESEARCH)).deny).toBe(undefined)
+  expect((await $.tool.call(RESEARCH)).deny?.startsWith('crossfeed:')).toBe(true)
   await $.agent.spawn({ ...SPAWN, model: 'fable' })
   expect(world.spawns[0]?.model).toBe('fable')
 })
@@ -941,14 +923,14 @@ const BAD_USAGE = [
   JSON.stringify(MODEL_USAGE).replace('62', '1e400'),
 ]
 for (let index = 0; index < BAD_USAGE.length; index++) {
-  test(`bad usage output ${index} fails safe without changing 0.1 routing`, async ($, on) => {
+  test(`bad usage output ${index} preserves headroom routing`, async ($, on) => {
     const world = scarce(on)
     world.claudeUsage = processResult(BAD_USAGE[index]!)
     await start($)
     await $.agent.spawn(SPAWN)
     expect(world.spawns[0]?.model).toBe(undefined)
     const call = await $.tool.call(RESEARCH)
-    expect(call.deny).toBe(undefined)
+    expect(call.deny?.startsWith('crossfeed:')).toBe(true)
     expect(call.context?.some(note => note.includes('weekly')) ?? false).toBe(false)
     expect((await $.tool.call(AGENT)).deny?.startsWith('crossfeed:')).toBe(true)
   })
@@ -1041,7 +1023,7 @@ test('a call that stays is recorded while the engine runs it, with no wait befor
   let release: () => void = () => {}
   world.decisionGate = new Promise(resolve => { release = resolve })
   let settled = false
-  const pending = $.tool.call(RESEARCH).then(result => { settled = true; return result })
+  const pending = $.tool.call({ ...RESEARCH, prompt: 'Design the UI' }).then(result => { settled = true; return result })
   for (let i = 0; i < 1000 && world.agents.length === 0; i++) await Promise.resolve()
   for (let i = 0; i < 100; i++) await Promise.resolve()
   // The engine has run the call; the hook still waits for its record before it returns.
@@ -1055,8 +1037,8 @@ test('a call that stays is recorded while the engine runs it, with no wait befor
   const script = world.processes[0]!.argv[2]!
   expect(world.decisions.map(call => [call.argv, call.timeout])).toEqual([[['python3', '-I', script, 'record'], 5000]])
   expect(decisions(world)[0]).toEqual(expect.objectContaining({
-    session: 'test-session', mode: 'auto', main_model: 'opus', description: 'Research vendors', eligible: true, tier: 'B',
-    tier_reason: 'no check command', handed_off: false, reason: 'pressure is low', five_hour: 5, brief_file: null,
+    session: 'test-session', mode: 'auto', main_model: 'opus', description: 'Research vendors', eligible: true, tier: 'C',
+    tier_reason: 'design or front-end judgment', handed_off: false, reason: 'tier C stays on Claude', five_hour: 5, brief_file: null,
   }))
   expect(world.processes.some(call => call.argv[3] === 'decision')).toBe(false)
 })
@@ -1069,7 +1051,7 @@ test('a hand-off is recorded after its brief is saved, with the saved path', asy
   expect(result.deny?.startsWith('crossfeed:')).toBe(true)
   expect(world.sequence.indexOf('stash') < world.sequence.indexOf('decision')).toBe(true)
   expect(decisions(world)).toEqual([expect.objectContaining({
-    description: 'Implement parser', tier: 'A', handed_off: true, reason: 'tier A has enough Codex headroom', brief_file: '/tmp/检查 brief.md',
+    description: 'Implement parser', tier: 'A', handed_off: true, reason: 'Codex has headroom', brief_file: '/tmp/检查 brief.md',
   })])
   world.rejectStash = true
   await $.tool.call(AGENT)
@@ -1083,7 +1065,7 @@ for (const failure of ['throw', 'deny', 'nonzero', 'opaque'] as const) {
     await start($)
     await measure($, world, 5)
     world.decisionFailure = failure
-    expect(await $.tool.call(RESEARCH)).toEqual(AGENT_RESULT)
+    expect(await $.tool.call({ ...RESEARCH, prompt: 'Design the UI' })).toEqual(AGENT_RESULT)
     expect(world.agents.length).toBe(1)
     const handoff = await $.tool.call(AGENT)
     expect(handoff.deny?.startsWith('crossfeed: run this on Codex')).toBe(true)
@@ -1117,12 +1099,12 @@ test('overlapping calls each record and log their own decision', async ($, on) =
   const first = $.tool.call(AGENT)
   for (let i = 0; i < 1000 && !world.sequence.includes('stash'); i++) await Promise.resolve()
   expect(world.sequence.includes('stash')).toBe(true)
-  expect(await $.tool.call(RESEARCH)).toEqual(AGENT_RESULT)
+  expect(await $.tool.call({ ...RESEARCH, prompt: 'Design the UI' })).toEqual(AGENT_RESULT)
   release()
   expect((await first).deny?.startsWith('crossfeed:')).toBe(true)
   expect(decisions(world).map(record => [record.description, record.handed_off])).toEqual([['Research vendors', false], ['Implement parser', true]])
   expect(world.logs.filter(line => line.startsWith('last subagent call:'))).toEqual([
-    'last subagent call: stayed on Claude (pressure is low)',
+    'last subagent call: stayed on Claude (tier C stays on Claude)',
     'last subagent call: handed to Codex (has a check command and is implementation-type work)',
   ])
 })
@@ -1152,33 +1134,9 @@ test('a call whose engine run fails is not run a second time by the fail-open ha
   await start($)
   await measure($, world, 5)
   world.throwAgent = true
-  await $.tool.call(RESEARCH).catch(() => undefined)
+  await $.tool.call({ ...RESEARCH, prompt: 'Design the UI' }).catch(() => undefined)
   expect(world.agents.length).toBe(1)
   expect(world.decisions.length).toBe(1)
-})
-
-test('a call that finishes its Codex probe after a later call still counts that later stay', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 2, resetsAt: RESET }]
-  await start($)
-  // The Codex reading is now old enough that the next eligible call probes again.
-  world.now += 6 * MINUTE
-  let release: () => void = () => {}
-  world.quotaGate = new Promise(resolve => { release = resolve })
-  const quotas = world.sequence.filter(name => name === 'quota').length
-  const first = $.tool.call(RESEARCH)
-  for (let i = 0; i < 1000 && world.sequence.filter(name => name === 'quota').length === quotas; i++) await Promise.resolve()
-  // More than the clock-skew allowance passes while the first call's probe runs.
-  world.now += 2 * MINUTE
-  // Inside the probe throttle, this call decides at once and stays.
-  expect(await $.tool.call(RESEARCH)).toEqual(AGENT_RESULT)
-  world.now += 1000
-  release()
-  expect(await first).toEqual(AGENT_RESULT)
-  world.now += 1000
-  const third = await $.tool.call(RESEARCH)
-  expect(third.deny?.startsWith('crossfeed:')).toBe(true)
-  expect(decisions(world).map(record => record.burst)).toEqual([0, 1, 2])
 })
 
 test('a refusal states the readings its call was decided on, not ones that arrived while the brief was saved', async ($, on) => {
@@ -1212,26 +1170,6 @@ test('a usage update that lands while a call reads the main model is not overwri
   release()
   expect((await call).deny?.startsWith('crossfeed:')).toBe(true)
   expect(decisions(world)[0]?.five_hour).toBe(95)
-})
-
-test('a call that waits on its main-model read still counts a stay decided meanwhile', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 2, resetsAt: RESET }]
-  await start($)
-  let release: () => void = () => {}
-  world.modelGate = new Promise(resolve => { release = resolve })
-  world.holdModelReadAt = world.modelReads + 2
-  const first = $.tool.call(RESEARCH)
-  for (let i = 0; i < 1000 && !world.modelHeld; i++) await Promise.resolve()
-  expect(world.modelHeld).toBe(true)
-  world.now += 2 * MINUTE
-  expect(await $.tool.call(RESEARCH)).toEqual(AGENT_RESULT)
-  world.now += 1000
-  release()
-  expect(await first).toEqual(AGENT_RESULT)
-  world.now += 1000
-  expect((await $.tool.call(RESEARCH)).deny?.startsWith('crossfeed:')).toBe(true)
-  expect(decisions(world).map(record => record.burst)).toEqual([0, 1, 2])
 })
 
 test('a usage reply that arrives after a newer usage update is dropped', async ($, on) => {
@@ -1360,16 +1298,17 @@ test('off suppresses the static section on each compose and auto restores the sa
 })
 
 for (const stop of [75.5, 85]) {
-  test(`the configured stop ${stop} reaches fresh, resumed, stretch and refusal commands`, { options: { mode: 'always', codexStopPercent: stop, stretchCalls: 1, model: 'explicit-model' } }, async ($, on) => {
+  test(`the configured stop ${stop} reaches fresh, resumed, stretch and refusal commands`, { options: { codexStopPercent: stop, stretchCalls: 1 } }, async ($, on) => {
     const world = setup(on)
     world.usage = [{ kind: 'five_hour', percentUsed: 5, resetsAt: RESET }]
     await start($)
+    await measure($, world, 85)
     const lines = (await $.prompt.compose(COMPOSE)).sections[1]!.text.split('\n')
     const result = await $.tool.call({ tool: 'Bash', command: 'true' })
     const refusal = await $.tool.call(AGENT)
     const commands = [lines.find(line => line.includes('run --kind task|review|research')), lines.find(line => line.includes('run --resume <job>')),
       result.context?.find(text => text.includes('run --kind task')), refusal.deny?.split('\n')[3]]
-    expect(refusal.deny?.includes("--model 'explicit-model'")).toBe(true)
+    expect(refusal.deny?.includes('--model')).toBe(false)
     for (const cmd of commands) {
       expect(cmd?.includes('run ')).toBe(true)
       expect(cmd?.includes('--codex-stop')).toBe(stop !== 85)
@@ -1378,92 +1317,32 @@ for (const stop of [75.5, 85]) {
   })
 }
 
-test('tool and prompt notices await their own nudge records and retain their session across clear', { options: { mode: 'always', stretchCalls: 1 } }, async ($, on) => {
+test('stretch waits for its nudge record and retains its session across clear', { options: { stretchCalls: 1 } }, async ($, on) => {
   const world = setup(on)
   await start($)
+  await measure($, world, 85)
   let release = () => {}
   world.nudgeGate = new Promise<void>(resolve => { release = resolve })
-  let toolDone = false
-  const tool = $.tool.call({ tool: 'Bash', command: 'true' }).then(result => { toolDone = true; return result })
-  for (let i = 0; i < 1000 && !world.nudges.length; i++) await Promise.resolve()
-  expect(world.nudges.length).toBe(1)
-  expect(toolDone).toBe(false)
+  let done = false
+  const tool = $.tool.call({ tool: 'Bash', command: 'true' }).then(result => { done = true; return result })
+  await waitForBackground(() => !!world.nudges.length)
+  expect(done).toBe(false)
   await $.session.end({ reason: 'clear', sessionId: 'test-session', resume: { id: 'test-session' } })
-  world.sessionId = 'new-session'
-  let promptDone = false
-  const prompt = $.prompt.submit({ text: 'Next', wait: false, origin: ORIGIN }).then(result => { promptDone = true; return result })
-  for (let i = 0; i < 1000 && world.nudges.length < 2; i++) await Promise.resolve()
-  expect(world.nudges.length).toBe(2)
-  expect(promptDone).toBe(false)
   release()
-  const context = (await tool).context
-  expect(context?.length).toBe(3)
-  expect(context?.[0]).toBe('existing tool context')
-  expect(context?.[1]?.includes('hand-offs are on')).toBe(true)
-  expect(context?.[2]?.includes('1 main-loop tool calls')).toBe(true)
-  expect((await prompt).context?.[0]?.includes('crossfeed is set to always')).toBe(true)
-  expect(world.bashCalls).toBe(1)
-  const script = world.processes[0]!.argv[2]!
-  for (const call of world.nudges) {
-    expect(call.argv).toEqual(['python3', '-I', script, 'record'])
-    expect(call.timeout).toBe(5000)
-  }
+  expect((await tool).context?.some(note => note.includes('1 main-loop tool calls'))).toBe(true)
   expect(world.nudges.map(call => JSON.parse(call.stdin!))).toEqual([
-    { type: 'nudge', session: 'test-session', kind: 'balance-on', reasons: ['always'], calls: null },
-    { type: 'nudge', session: 'new-session', kind: 'balance-on', reasons: ['always'], calls: null },
-    { type: 'nudge', session: 'test-session', kind: 'stretch', reasons: ['always'], calls: 1 },
-  ])
-})
-
-test('both weekly fields and the account-week refusal survive a newer measure during stash', async ($, on) => {
-  const world = setup(on)
-  const week = { kind: 'seven_day' as const, percentUsed: 79, resetsAt: new Date(BASE + 3.5 * 1440 * MINUTE).toISOString() }
-  world.usage = [{ kind: 'five_hour', percentUsed: 5, resetsAt: RESET }, week]
-  await start($)
-  let release = () => {}
-  world.stashGate = new Promise<void>(resolve => { release = resolve })
-  const call = $.tool.call(RESEARCH)
-  for (let i = 0; i < 1000 && !world.sequence.includes('stash'); i++) await Promise.resolve()
-  expect(world.sequence.includes('stash')).toBe(true)
-  await measure($, world, 10)
-  release()
-  const deny = (await call).deny ?? ''
-  expect(deny.split('\n')[1]).toBe('Why: tier B; Claude all-models weekly 79% used, ahead of an even pace (50%).')
-  expect(deny.includes('--kind subagent --cause account-week')).toBe(true)
-  expect(decisions(world)[0]).toEqual(expect.objectContaining({
-    cause: 'account-week', account_week: { percent: 79, line: 50, state: 'ahead' }, codex_surplus: -18,
-  }))
-})
-
-test('prompt submission records balance-off only after a known recovery and never probes', async ($, on) => {
-  const world = setup(on)
-  const week = { kind: 'seven_day' as const, percentUsed: 79, resetsAt: new Date(BASE + 3.5 * 1440 * MINUTE).toISOString() }
-  world.usage = [week]
-  await start($)
-  const prompt = { text: 'Next', wait: false, origin: ORIGIN }
-  expect((await $.prompt.submit(prompt)).context?.[0]?.includes('hand-offs are on')).toBe(true)
-  world.now += 16 * MINUTE
-  expect((await $.prompt.submit(prompt)).context ?? []).toEqual([])
-  expect(world.processes.filter(call => call.argv[3] === 'quota').length).toBe(1)
-  expect(world.usageProcesses.length).toBe(1)
-  world.usage = [{ ...week, percentUsed: 10 }]
-  await $.session.measure({ context: { window: 200000 }, rateLimits: world.usage, changed: ['rateLimits'] })
-  expect((await $.prompt.submit(prompt)).context?.[0]?.includes('hand-offs are off')).toBe(true)
-  expect((await $.prompt.submit(prompt)).context ?? []).toEqual([])
-  expect(world.nudges.map(call => JSON.parse(call.stdin!))).toEqual([
-    { type: 'nudge', session: 'test-session', kind: 'balance-on', reasons: ['account-week'], calls: null },
-    { type: 'nudge', session: 'test-session', kind: 'balance-off', reasons: [], calls: null },
+    { type: 'nudge', session: 'test-session', kind: 'stretch', reasons: ['pressure'], calls: 1 },
   ])
 })
 
 for (const failure of ['throw', 'deny', 'nonzero'] as const) {
-  test(`a failed nudge write (${failure}) still delivers the notice and never replays the tool`, async ($, on) => {
+  test(`a failed nudge write (${failure}) still delivers the notice and never replays the tool`, { options: { stretchCalls: 1 } }, async ($, on) => {
     const world = setup(on)
     await start($)
-    await command($, 'always')
+    await measure($, world, 85)
     world.nudgeFailure = failure
     const result = await $.tool.call({ tool: 'Bash', command: 'true' })
-    expect(result.context?.[1]?.includes('hand-offs are on')).toBe(true)
+    expect(result.context?.some(note => note.includes('main-loop tool calls'))).toBe(true)
     expect(world.bashCalls).toBe(1)
     expect(world.nudges.length).toBe(1)
     expect(world.logs.some(line => line.startsWith('crossfeed: nudge record'))).toBe(true)
@@ -1496,7 +1375,7 @@ for (const [age, kept] of [[0, 30], [60, 40]] as const) {
   })
 }
 
-test('a tool finishing after clear leaves the new conversation’s notices and count for its own calls', { options: { mode: 'always', stretchCalls: 1 } }, async ($, on) => {
+test('a tool finishing after clear leaves the new conversation’s notices and count for its own calls', { options: { stretchCalls: 1 } }, async ($, on) => {
   const world = setup(on)
   await start($)
   let release = () => {}
@@ -1508,14 +1387,13 @@ test('a tool finishing after clear leaves the new conversation’s notices and c
   expect(world.clockHeld).toBe(true)
   await $.session.end({ reason: 'clear', sessionId: 'test-session', resume: { id: 'test-session' } })
   world.sessionId = 'new-session'
-  await measure($, world, 5)
+  await measure($, world, 85)
   release()
   expect((await old).context).toEqual(['existing tool context'])
   expect(world.nudges.length).toBe(0)
   await $.tool.call(bash)
   expect(world.nudges.map(call => JSON.parse(call.stdin!))).toEqual([
-    { type: 'nudge', session: 'new-session', kind: 'balance-on', reasons: ['always'], calls: null },
-    { type: 'nudge', session: 'new-session', kind: 'stretch', reasons: ['always'], calls: 1 },
+    { type: 'nudge', session: 'new-session', kind: 'stretch', reasons: ['pressure'], calls: 1 },
   ])
 })
 
@@ -1574,7 +1452,7 @@ test('breaker checks registered Workflow, Agent, teammate and command-fork tasks
   await start($)
   await measure($, world, 20)
   await $.tool.call(WORKFLOW)
-  await $.tool.call({ ...AGENT, prompt: 'Brief' })
+  await $.tool.call({ ...AGENT, prompt: 'Design the API' })
   world.nextAgentId = 'teammate'
   await $.agent.spawn({ ...SPAWN, background: true, isTeammate: true })
   world.nextAgentId = 'fork'

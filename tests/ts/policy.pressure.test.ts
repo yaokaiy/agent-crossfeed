@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import { DEFAULTS } from '../../hooks/config'
-import { CODEX_MAX_AGE, INITIAL_PRESSURE, codexStop, codexSurplus, decide, forecast, knownHeadroom, headroomCause, pressure, shortWindow, updatePressure } from '../../hooks/policy'
+import { INITIAL_PRESSURE, codexStop, decide, forecast, knownHeadroom, headroomCause, pressure, shortWindow, updatePressure } from '../../hooks/policy'
 import type { ClaudeReading, CodexReading, PressureState, Tier } from '../../hooks/policy'
 
 const BASE = 1794902400000
@@ -207,59 +207,13 @@ test('headroom takes the minimum across windows and treats six hours as short', 
   expect(knownHeadroom({ windows: [{ minutes: 361, usedPercent: 80 }], limitReached: false, readAt: BASE }, DEFAULTS, BASE)).toBe(0.25)
 })
 
-test('auto decision table uses exact tier A headroom and tier B pressure boundaries', async () => {
-  const cases: [Tier, number, number, boolean][] = [
-    ['A', 0, 0.5, true], ['A', 0.8, 0.49, false], ['A', 0, 1, true],
-    ['B', 0.3, 0.01, true], ['B', 0.29, 1, false], ['B', 0.8, 0, false],
-    ['C', 0.8, 1, false], ['C', 0, 0.5, false],
-  ]
-  for (const [tier, P, g, handOff] of cases) {
-    expect(decide({ tier, P, g, mode: 'auto', claudeKnown: true }).handOff).toBe(handOff)
+test('positive headroom routes A and B', async () => {
+  for (const tier of ['A', 'B', 'C'] as Tier[]) {
+    for (const g of [0, 0.001, 0.49, 1]) {
+      expect(decide({ tier, g, mode: 'auto' }).handOff).toBe(g > 0 && tier !== 'C')
+      expect(decide({ tier, g, mode: 'off' }).handOff).toBe(false)
+    }
   }
-  expect(decide({ tier: 'A', P: 0.8, g: 0.49, mode: 'auto', claudeKnown: true }).reason).toBe('Codex headroom is low')
-  expect(decide({ tier: 'B', P: 0.29, g: 1, mode: 'auto', claudeKnown: true }).reason).toBe('pressure is low')
-})
-
-test('off, missing readings and tier C veto always in the specified order', async () => {
-  const input = { tier: 'A' as Tier, P: 0, g: 1, mode: 'always' as const, claudeKnown: true }
-  expect(decide({ ...input, mode: 'off', claudeKnown: false, g: 0 })).toEqual({ handOff: false, reason: 'crossfeed is off' })
-  expect(decide({ ...input, claudeKnown: false, g: 0 })).toEqual({ handOff: false, reason: 'no Claude reading yet' })
-  expect(decide({ ...input, g: 0, tier: 'C' })).toEqual({ handOff: false, reason: 'no Codex headroom' })
-  expect(decide({ ...input, g: -1 })).toEqual({ handOff: false, reason: 'no Codex headroom' })
-  expect(decide({ ...input, tier: 'C' })).toEqual({ handOff: false, reason: 'tier C stays on Claude' })
-  for (const tier of ['A', 'B'] as Tier[]) {
-    expect(decide({ ...input, tier, g: 0.01 }).handOff).toBe(true)
-  }
-})
-
-test('Codex surplus needs a fresh reading and a live long window with a reset', async () => {
-  const week = weekly(20, 3.5)
-  for (const value of [
-    undefined, { ...week, windows: [] }, { ...week, windows: [{ minutes: 360, usedPercent: 0, resetsAt: RESET }] },
-    { ...week, limitReached: true }, weekly(0), weekly(0, 0), weekly(0, -1),
-    { ...week, readAt: BASE - CODEX_MAX_AGE - 1 }, { ...week, readAt: BASE + CODEX_MAX_AGE + 1 },
-  ]) expect(codexSurplus(value, DEFAULTS, BASE)).toBe(undefined)
-  for (const readAt of [BASE - CODEX_MAX_AGE, BASE, BASE + CODEX_MAX_AGE]) {
-    expect(codexSurplus({ ...week, readAt }, DEFAULTS, BASE)).toEqual({ points: 30, onAt: 15, offAt: 10 })
-  }
-})
-
-test('surplus uses the longest window and its own duration, and the stop sets the threshold near the reset', async () => {
-  const window = { minutes: 14 * 1440, usedPercent: 40, resetsAt: BASE + 7 * DAY }
-  const value = weekly(5, 1)
-  value.windows.push(window)
-  for (const windows of [value.windows, [...value.windows].reverse()]) {
-    expect(codexSurplus({ ...value, windows }, DEFAULTS, BASE)).toEqual({ points: 10, onAt: 15, offAt: 10 })
-    expect(codexSurplus({ ...value, windows }, { ...DEFAULTS, codexStopPercent: 100 }, BASE)).toEqual({ points: 10, onAt: 15, offAt: 10 })
-  }
-  expect(codexSurplus(weekly(10, 8), DEFAULTS, BASE)).toEqual({ points: -10, onAt: 15, offAt: 10 })
-  expect(codexSurplus(weekly(70, 1.75), DEFAULTS, BASE)).toEqual({ points: 5, onAt: 10.625, offAt: 7.083333 })
-  expect(codexSurplus(weekly(80, 0.875), DEFAULTS, BASE)).toEqual({ points: 7.5, onAt: 5.3125, offAt: 3.541667 })
-  expect(codexSurplus(weekly(80, 0.875), { ...DEFAULTS, codexStopPercent: 50 }, BASE)).toEqual({ points: 7.5, onAt: 3.125, offAt: 2.083333 })
-  // Decimal inputs land exactly on decimal thresholds at a millionth of a point, whatever the binary fraction.
-  expect(codexSurplus(weekly(5, 5.6), DEFAULTS, BASE)).toEqual({ points: 15, onAt: 15, offAt: 10 })
-  expect(codexSurplus(weekly(55.6, 2.1), { ...DEFAULTS, codexStopPercent: 96 }, BASE)).toEqual({ points: 14.4, onAt: 14.4, offAt: 9.6 })
-  expect(codexSurplus(weekly(55.2, 2.94), { ...DEFAULTS, codexStopPercent: 20 }, BASE)).toEqual({ points: 2.8, onAt: 4.2, offAt: 2.8 })
 })
 
 test('stops match the literal fixtures that tests/py/test_quota.py checks for the dispatcher', async () => {
@@ -275,14 +229,13 @@ test('stops match the literal fixtures that tests/py/test_quota.py checks for th
   // Lengths and resets too large for milliseconds keep the configured stop, or clamp to the window.
   expect(codexStop({ minutes: 1e308, usedPercent: 0 }, DEFAULTS, BASE)).toBe(85)
   expect(codexStop({ minutes: 10080, usedPercent: 0, resetsAt: 1e308 }, DEFAULTS, BASE)).toBe(85)
-  expect(codexSurplus({ windows: [{ minutes: 1e308, usedPercent: 0, resetsAt: BASE + DAY }], limitReached: false, readAt: BASE }, DEFAULTS, BASE)).toBe(undefined)
 })
 
 test('headroom is exactly one half when the margin is half the taper', async () => {
   // A stop of 80 with 96% of the week left is 80.8; the taper is 19.6 and 71% used leaves 9.8 points.
   const codex = weekly(71, 6.72)
   expect(knownHeadroom(codex, { ...DEFAULTS, codexStopPercent: 80 }, BASE)).toBe(0.5)
-  expect(decide({ tier: 'A', P: 0, g: knownHeadroom(codex, { ...DEFAULTS, codexStopPercent: 80 }, BASE)!, mode: 'auto', claudeKnown: true }).handOff).toBe(true)
+  expect(decide({ tier: 'A', g: knownHeadroom(codex, { ...DEFAULTS, codexStopPercent: 80 }, BASE)!, mode: 'auto' }).handOff).toBe(true)
 })
 
 test('the long-window stop rises from the configured stop to 100 at the reset', async () => {

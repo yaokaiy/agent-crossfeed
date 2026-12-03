@@ -51,9 +51,9 @@ test('eligible rejects empty briefs and every unsupported tool pattern', async (
   }
 })
 
-test('fit keeps short and design briefs on Claude before considering checks', async () => {
+test('fit treats short briefs by their content', async () => {
   for (const prompt of ['', '\r\n ', 'x'.repeat(60), ' '.repeat(50) + 'x'.repeat(99)]) {
-    expect(fit({ prompt })).toEqual({ tier: 'C', reason: 'brief under 100 characters' })
+    expect(fit({ prompt })).toEqual({ tier: 'B', reason: 'no check command' })
   }
   expect(fit({ prompt: 'Design the API for the billing module. ' + implementation + ' Check: pytest' })).toEqual({
     tier: 'C', reason: 'design or front-end judgment',
@@ -96,7 +96,7 @@ test('toConfig validates types and finite positive numbers', async () => {
   }
   expect(toConfig({ mode: 1, effort: false, model: 1, eligibleTypes: ['a'] })).toEqual(DEFAULTS)
   expect(toConfig({ mode: 'always', effort: 'xhigh', model: 'm', stretchCalls: 2, codexStopPercent: 80, timeoutMinutes: 5 })).toEqual({
-    ...DEFAULTS, mode: 'always', effort: 'xhigh', model: 'm', stretchCalls: 2, codexStopPercent: 80, timeoutMinutes: 5,
+    ...DEFAULTS, mode: 'auto', stretchCalls: 2, codexStopPercent: 80, timeoutMinutes: 5,
   })
   expect(toConfig({ mode: 'off', effort: '', model: '' }).mode).toBe('off')
   expect(toConfig({ shedPercent: 100 })).toEqual({ ...DEFAULTS, shedPercent: 100 })
@@ -104,7 +104,7 @@ test('toConfig validates types and finite positive numbers', async () => {
 })
 
 test('fit recognises the spellings the documentation lists', async () => {
-  const pad = ' Details follow in the rest of this brief so that it is long enough to be considered at all.'
+  const pad = ' See the requirements in the brief.'
   expect(fit({ prompt: 'Rework the front end of the settings page.' + pad }).tier).toBe('C')
   expect(fit({ prompt: 'We are brainstorming names for the new module.' + pad }).tier).toBe('C')
   expect(fit({ prompt: 'Make pass the suite in tests/test_parser.py again.' + pad + ' Check: pytest tests/test_parser.py' }).tier).toBe('A')

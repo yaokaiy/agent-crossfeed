@@ -6,8 +6,26 @@ All notable changes to this project are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- `run --stakes routine|important` and role-based model and effort selection. Configure the two slugs with `CROSSFEED_EXECUTION_MODEL` and `CROSSFEED_JUDGMENT_MODEL`.
+- One fresh acceptance review and two resumed checks per tagged artifact. `--owner-ok` records the owner’s words for additional reviews.
+
+### Changed
+
+- Tagged review resumes require a tagged fresh review at the root of the chain. Other kinds of resume can still add an artifact label to untagged work.
+- Fresh jobs always pass an explicit model and refuse to start if a readable model cache lacks the selected slug, including a `--model` override. Resumes inherit model, effort and stakes, with an optional effort override.
+- Eligible tier A and B calls go to Codex whenever it has positive headroom. Short briefs follow the same fit rules as longer briefs. The legacy `always` mode is an alias for `auto`.
+
+### Fixed
+
+- Oversized decision and nudge rows are rejected before JSON decoding, with bounded input reads.
+- Toggling routing off and on preserves the observed pace crossing. A discarded warning can be delivered on a later crossing.
+
 ### Removed
 
+- The plugin’s `model` and `effort` options.
+- The codex-surplus, account-week and burst routing floors and their steering notices.
 - The `approveStages` option.
 - The `wake` option.
 - The `premiumFallback` option.

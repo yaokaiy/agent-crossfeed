@@ -1,4 +1,8 @@
+import contextlib
+import io
 import json
+import sys
+from unittest.mock import patch
 
 from helpers import CrossfeedCase, load_crossfeed, run_crossfeed
 
@@ -7,7 +11,7 @@ SPAWN = {"type": "spawn", "session": "session", "origin": "workflow", "outcome":
          "run_id": "wf_one", "agent_index": 2, "model": None}
 BREAKER = {"type": "breaker", "session": "session", "task_id": "task", "run_id": "wf_one",
            "outcome": "denied", "reason": "permission rule"}
-DECISION = {"type": "decision", "eligible": True, "handed_off": False, "account_week": None, "codex_surplus": None}
+DECISION = {"type": "decision", "eligible": True, "handed_off": False}
 NUDGE = {"type": "nudge", "session": "s", "kind": "stretch", "calls": 12, "reasons": ["limit"]}
 
 
@@ -77,3 +81,29 @@ class RecordTests(CrossfeedCase):
     def test_crlf_and_a_leading_utf8_bom(self):
         payload = ("\ufeff" + json.dumps(SPAWN) + "\r\n" + json.dumps(NUDGE) + "\r\n").encode()
         self.assertEqual([row["type"] for row in self.record(payload, 2, 0)], ["spawn", "nudge"])
+
+    def test_bounded_read_before_decode(self):
+        cf = load_crossfeed()
+
+        class BoundedInput(io.BytesIO):
+            def readline(self, size=-1):
+                if not 0 < size <= 17000:
+                    raise AssertionError("expected a bounded read")
+                return super().readline(size)
+
+            def __iter__(self):
+                raise AssertionError("unbounded line iteration")
+
+        for kind in ("decision", "nudge"):
+            for row in ({"type": kind, "extra": "x" * 100000},
+                        {"extra": {"type": "spawn", "value": "x" * 100000}, "type": kind}):
+                payload = json.dumps(row).encode() + b"\n"
+                output = io.StringIO()
+                with patch.object(sys, "stdin", io.TextIOWrapper(BoundedInput(payload))), \
+                        patch.object(cf.json, "loads", side_effect=AssertionError("decoded oversized row")), \
+                        contextlib.redirect_stdout(output):
+                    self.assertEqual(cf.main(["record"]), 0)
+                self.assertEqual(json.loads(output.getvalue()), {"written": 0, "skipped": 1})
+        for row in (SPAWN, BREAKER):
+            payload = {"extra": "x" * 100000, **row}
+            self.assertEqual(self.record(json.dumps(payload).encode(), 1, 0)[-1]["type"], row["type"])

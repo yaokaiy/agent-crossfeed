@@ -1,7 +1,7 @@
 {
   "name": "agent-crossfeed",
   "version": "0.5.2",
-  "description": "Routes suitable Claude Code subagent calls to the Codex CLI based on Claude's five-hour pace, all-models weekly usage, and Codex headroom and surplus. Reports model limits and prompts Claude to hand off checkable tasks.",
+  "description": "Routes eligible Claude Code subagent calls to Codex while Codex has headroom. Tracks Claude usage and protects background work near the five-hour limit.",
   "author": {
     "name": "yaokaiy"
   },
@@ -11,32 +11,13 @@
     "mode": {
       "type": "string",
       "title": "Crossfeed mode",
-      "description": "auto routes on both quotas; always hands off every eligible tier A and B call while Codex has headroom and Claude's 5-hour usage is known; off stops steering.",
+      "description": "auto hands off eligible tier A and B calls while Codex has headroom. off stops steering.",
       "options": [
         "auto",
         "always",
         "off"
       ],
       "default": "auto"
-    },
-    "effort": {
-      "type": "string",
-      "title": "Codex reasoning effort",
-      "description": "Codex reasoning effort for subagent hand-offs.",
-      "options": [
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max"
-      ],
-      "default": "high"
-    },
-    "model": {
-      "type": "string",
-      "title": "Codex model",
-      "description": "Codex model for subagent hand-offs. Leave empty to use the judgment model for eligible reviews, research and tier B subagent jobs when available, or the Codex default otherwise.",
-      "default": ""
     },
     "eligibleTypes": {
       "type": "string",
@@ -47,7 +28,7 @@
     "stretchCalls": {
       "type": "number",
       "title": "Long-stretch reminder",
-      "description": "Counted hands-on main-loop tool calls in one prompt before the one hand-off reminder, sent while hand-offs are on.",
+      "description": "Counted main-loop tool calls per prompt before a hand-off reminder under Claude pressure or a model limit.",
       "default": 12
     },
     "codexStopPercent": {

@@ -13,14 +13,14 @@ test('shellQuote preserves empty strings, apostrophes and shell metacharacters',
 
 test('dispatchCommand builds the documented command and omits absent and default options', async () => {
   expect(dispatchCommand(dispatch)).toBe(command)
-  expect(dispatchCommand({ ...dispatch, tier: 'B', write: false, worktree: false, effort: 'high', model: '', timeoutMinutes: 30 })).toBe(
+  expect(dispatchCommand({ ...dispatch, tier: 'B', write: false, worktree: false, timeoutMinutes: 30 })).toBe(
     "python3 -I '/x/crossfeed.py' run --tier B --kind subagent --dir '/tmp/a b/它' <<'CROSSFEED_BRIEF_EOF'",
   )
 })
 
 test('dispatchCommand quotes every variable string argument and includes overrides', async () => {
-  expect(dispatchCommand({ ...dispatch, script: "/x/it's/crossfeed.py", session: 's;$(echo x)', effort: 'xhigh', model: 'a model', timeoutMinutes: 5 })).toBe(
-    "python3 -I '/x/it'\\''s/crossfeed.py' run --tier A --kind subagent --dir '/tmp/a b/它' --write --worktree --session 's;$(echo x)' --effort 'xhigh' --model 'a model' --timeout 5 <<'CROSSFEED_BRIEF_EOF'",
+  expect(dispatchCommand({ ...dispatch, script: "/x/it's/crossfeed.py", session: 's;$(echo x)', timeoutMinutes: 5 })).toBe(
+    "python3 -I '/x/it'\\''s/crossfeed.py' run --tier A --kind subagent --dir '/tmp/a b/它' --write --worktree --session 's;$(echo x)' --timeout 5 <<'CROSSFEED_BRIEF_EOF'",
   )
   expect(dispatchCommand({ ...dispatch, session: '' }).includes("--session ''")).toBe(true)
 })
@@ -58,17 +58,18 @@ test('staticSection reproduces the fixed copy exactly', async () => {
     '# crossfeed: handing work to Codex',
     'This session can hand self-contained work to the Codex CLI, which runs on a separate subscription. crossfeed watches both quotas and tells you when to use it.',
     '- When a subagent call is refused with a message that starts with "crossfeed:", run the command in that message. Do not retry the subagent.',
-    '- When a crossfeed notice says hand-offs are on, decide at the start of each task, before your first command: if its core is execution with a result you can check (run the tests and fix until they pass, a change across several files, three or more dependent shell steps, a search or data analysis over many files), write a full brief and run it on Codex. Keep talking with the user, design, architecture and UX decisions, steps that need tools only you have, and edits under about 20 lines for yourself.',
+    '- When a crossfeed notice recommends a hand-off, decide at the start of each task, before your first command: if its core is execution with a result you can check (run the tests and fix until they pass, a change across several files, three or more dependent shell steps, a search or data analysis over many files), write a full brief and run it on Codex. Keep talking with the user, design, architecture and UX decisions, steps that need tools only you have, and edits under about 20 lines for yourself.',
+    '- Pass --stakes important when the owner says the work matters, its result will be published, or the work is hard to undo.',
     '- Launch heavy workflows one at a time while hand-offs are on.',
-    `- Start a job as a background Bash command: \`python3 -I '/x/crossfeed.py' run --kind task|review|research [--write]\` with the brief on stdin. \`task\` is execution; \`review\` and \`research\` are judgment, and crossfeed gives them its strongest Codex model. You are notified when it exits. Never poll, sleep, or read its output early.`,
+    `- Start a job as a background Bash command: \`python3 -I '/x/crossfeed.py' run --kind task|review|research [--write]\` with the brief on stdin. \`task\` is execution; \`review\` and \`research\` are judgment, and crossfeed selects the model and effort from the role and stakes. You are notified when it exits. Never poll, sleep, or read its output early.`,
     '- A brief states the goal, the decisions already made, paths, constraints, the check command and the format of the answer. Codex sees none of this conversation.',
-    `- To fix or extend the same work, continue its thread with \`run --resume <job>\` and only the new instructions.`,
+    `- Start an acceptance review with \`--kind review --artifact <id>\` and check its fixes with \`run --kind review --resume <job>\`. For other follow-up work, use \`run --resume <job>\` with the new instructions.`,
     '- While a write job runs, do not edit files in its directory.',
     "- A Codex result is a claim. Check it before you report it: after a write job, read the change list and run the check as `python3 -I '/x/crossfeed.py' check <job> -- <command>`; after a read job that succeeded, verify its claims and record whether you used it as `python3 -I '/x/crossfeed.py' used <job> <yes|partly|no>`.",
     "- Exit code 75 means Codex is out of quota or at crossfeed's stop: do the work yourself.",
     '- Exit code 127 means the codex CLI was not found: do the work yourself and tell the user.',
   ].join('\n'))
-  expect(text.split('\n').length <= 12).toBe(true)
+  expect(text.split('\n').length <= 13).toBe(true)
   expect(text.split('/x/crossfeed.py').length - 1 <= 3).toBe(true)
 })
 
@@ -82,7 +83,7 @@ test('statusLine matches the full, waiting, off and reserve examples', async () 
 })
 
 test('statusLine handles partial readings and preserves zero percentages', async () => {
-  expect(statusLine({ mode: 'always', u: 0, P: 0, reserve: false })).toBe('crossfeed always · claude 5h 0% · codex unavailable · pressure 0')
+  expect(statusLine({ mode: 'auto', u: 0, P: 0, reserve: false })).toBe('crossfeed auto · claude 5h 0% · codex unavailable · pressure 0')
   expect(statusLine({ mode: 'auto', w: 0, codexPercent: 0, P: 0.25, reserve: false })).toBe('crossfeed auto · 7d 0% · codex wk 0% · pressure 0.25')
 })
 
@@ -131,8 +132,8 @@ test('all builders produce clean text without a trailing newline', async () => {
 const guidance = 'Add --write if the task must change files, drop it if not. Wait for the exit notification and do not poll. Check the result before you report it.'
 
 test('saved-brief command quotes the path and matches every option exactly', async () => {
-  expect(dispatchCommand({ ...dispatch, session: 'session', effort: 'xhigh', model: 'test model', timeoutMinutes: 5, briefFile: "/tmp/it's 检查.md" })).toBe(
-    "python3 -I '/x/crossfeed.py' run --tier A --kind subagent --dir '/tmp/a b/它' --write --worktree --session 'session' --effort 'xhigh' --model 'test model' --timeout 5 --brief-file '/tmp/it'\\''s 检查.md'",
+  expect(dispatchCommand({ ...dispatch, session: 'session', timeoutMinutes: 5, briefFile: "/tmp/it's 检查.md" })).toBe(
+    "python3 -I '/x/crossfeed.py' run --tier A --kind subagent --dir '/tmp/a b/它' --write --worktree --session 'session' --timeout 5 --brief-file '/tmp/it'\\''s 检查.md'",
   )
 })
 
@@ -195,10 +196,6 @@ test('model limits appear after seven-day usage and omit unknown readings', asyn
   expect(statusLine({ ...input, limits: [{ ...limit, state: 'full' }] }).includes('fable wk 62% full')).toBe(true)
 })
 
-test('dispatch commands quote custom causes', async () => {
-  expect(dispatchCommand({ ...dispatch, cause: 'x;$(echo y)' }).includes("--cause 'x;$(echo y)' --dir")).toBe(true)
-})
-
 test('ahead and full notices preserve labels and include reset times', async () => {
   for (const state of ['ahead', 'full'] as const) {
     const note = textBuilders.limitNotice({ ...limit, state })
@@ -226,9 +223,9 @@ test('limitLines describes pace, state and age', async () => {
 
 test('both refusal command forms carry the same custom stop before the input argument', async () => {
   for (const briefFile of [undefined, '/brief']) {
-    const options = { ...dispatch, cause: 'codex-surplus', model: 'my model', briefFile }
+    const options = { ...dispatch, briefFile }
     const input = briefFile ? "--brief-file '/brief'" : "<<'CROSSFEED_BRIEF_EOF'"
-    expect(dispatchCommand({ ...options, codexStopPercent: 91.5 }).endsWith("--model 'my model' --codex-stop 91.5 " + input)).toBe(true)
+    expect(dispatchCommand({ ...options, codexStopPercent: 91.5 }).endsWith("--codex-stop 91.5 " + input)).toBe(true)
     expect(dispatchCommand({ ...options, codexStopPercent: 85 })).toBe(dispatchCommand(options))
   }
 })

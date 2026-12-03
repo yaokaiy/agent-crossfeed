@@ -1,13 +1,13 @@
 import type { BackgroundState, BackgroundTask as Task } from '../types'
 import type { Config, Mode } from './config'
-import { CODEX_MAX_AGE, FIVE_HOUR_WINDOW_MS, INITIAL_PRESSURE, accountWeekState, bucketState, codexSurplus, familyOf, subagentFamily, decide, eligible, fit, forecast, headroomCause, knownHeadroom, shortProblem, pressure, shortWindow, spawnOrigin, updatePressure, weeklyWindow } from './policy'
-import type { AgentCall, BucketState, ClaudeReading, CodexReading, UsageReading, BucketView, Family, FiveHour, FloorCause, HandOffReason, PressureState, ShortWindow, Spawn, SpawnOrigin, Tier } from './policy'
-import { breakerNotice, balanceOffText, balanceOnText, limitLines, limitNotice, denyText, dispatchCommand, heredocDelimiter, paceWarning, pressureNotice, reserveNotice, shortWindowStatus, spawnDenial, statusLine, stretchReminder } from './text'
+import { CODEX_MAX_AGE, FIVE_HOUR_WINDOW_MS, INITIAL_PRESSURE, bucketState, familyOf, subagentFamily, decide, eligible, fit, forecast, headroomCause, knownHeadroom, shortProblem, pressure, shortWindow, spawnOrigin, updatePressure, weeklyWindow } from './policy'
+import type { AgentCall, ClaudeReading, CodexReading, UsageReading, BucketView, Family, FiveHour, HandOffReason, PressureState, ShortWindow, Spawn, SpawnOrigin, Tier } from './policy'
+import { breakerNotice, limitLines, limitNotice, denyText, dispatchCommand, heredocDelimiter, paceWarning, pressureNotice, reserveNotice, shortWindowStatus, spawnDenial, statusLine, stretchReminder } from './text'
 
 import type { LimitFact } from './text'
 
-export type Route = { tier: 'A' | 'B'; reason: string; cause?: FloorCause }
-export type Nudge = { session: string | null; kind: 'balance-on' | 'balance-off' | 'stretch'; reasons: HandOffReason[]; calls: number | null }
+export type Route = { tier: 'A' | 'B'; reason: string }
+export type Nudge = { session: string | null; kind: 'stretch'; reasons: HandOffReason[]; calls: number | null }
 export type Notice = { text: string; nudge?: Nudge }
 type SpawnRow = { type: 'spawn'; session: string | null; origin: SpawnOrigin; run_id: string | null;
   agent_index: number | null; model: string | null; outcome: 'started' | 'refused' | 'unconfirmed' }
@@ -86,7 +86,6 @@ function createBackgroundProtection(config: Config, initialSession?: string, sav
       if (mode === 'off') {
         notices = []
         paceAdvice = deliveredPaceAdvice
-        paceShort = false
       }
     },
     measure(reading: FiveHour, state: PressureState, now: number) {
@@ -111,7 +110,7 @@ function createBackgroundProtection(config: Config, initialSession?: string, sav
       observed = { ...reading, at: now }
       const latest = windowAt(state, now)
       const crossedPace = !paceShort && latest?.pace === true
-      paceShort = mode !== 'off' && latest?.pace === true
+      paceShort = latest?.pace === true
       if (!latest) return
       if (latest.shed && !current.shed) {
         current = { ...current, shed: {
@@ -120,8 +119,8 @@ function createBackgroundProtection(config: Config, initialSession?: string, sav
       } else if (current.shed && current.shed.resetAt === undefined && resetAt !== undefined) {
         current = { ...current, shed: { ...current.shed, resetAt } }
       }
-      if (!paceShort) return
-      const remindAboutTasks = crossedPace && current.tasks.length > 0 && paceAdvice !== 'tasks'
+      if (mode === 'off' || !crossedPace) return
+      const remindAboutTasks = current.tasks.length > 0 && paceAdvice !== 'tasks'
       if (!paceAdvice || remindAboutTasks) {
         notices.push({ text: paceWarning(latest, remindAboutTasks) })
         paceAdvice = remindAboutTasks ? 'tasks' : 'general'
@@ -202,14 +201,10 @@ export type DecisionRecord = {
   tier_reason: string | null
   handed_off: boolean
   reason: string
-  cause: FloorCause | null
-  burst: number
   pressure: number
   five_hour: number | null
   forecast: number | null
   seven_day: number | null
-  account_week: { percent: number; line: number | null; state: BucketState } | null
-  codex_surplus: number | null
   codex_headroom: number
   codex_weekly: number | null
   codex_age_s: number | null
@@ -231,9 +226,7 @@ export type Core = {
   codexAge(now: number): number
   needsCodex(call: AgentCall): boolean
   route(call: AgentCall, now: number): Route | undefined
-  lastStay(): number | undefined
   lastRecord(): DecisionRecord | undefined
-  forgetStay(time: number): void
   denial(route: Route, call: AgentCall, cwd: string, now: number, decided: DecisionRecord, briefFile?: string): string
   lastDecision(): string
   toolCall(tool: string, now?: number): Notice | undefined
@@ -247,13 +240,7 @@ export type Core = {
 
 const COUNTED_TOOLS = ['Bash', 'Edit', 'Write', 'Read', 'Grep', 'Glob', 'NotebookEdit']
 
-// Overlapping calls are decided in the order they finish their probes, so a stay can be dated
-// slightly after the call being decided. Only a clock that went back further drops it.
 const CLOCK_SKEW = 60000
-
-function recentStays(stays: number[], now: number): number[] {
-  return stays.filter(time => time >= now - 10 * 60000 && time <= now + CLOCK_SKEW)
-}
 
 export function createCore(config: Config, script: string, session?: string, saved?: BackgroundState): Core {
   let mode = config.mode
@@ -266,19 +253,15 @@ export function createCore(config: Config, script: string, session?: string, sav
   const limitNotified = new Set<string>()
   let limitNotices: { family: Family; state: 'ahead' | 'full' }[] = []
   let reading: ClaudeReading = {}
-  let sevenDayReadAt = 0
   let codex: CodexReading | undefined
   let codexProblem: string | undefined
   let lockoutResetAt: number | undefined
-  let stayedCalls: number[] = []
-  let lastStay: number | undefined
   let lastRecord: DecisionRecord | undefined
   let state = INITIAL_PRESSURE
   let pressureNotified = false
   let reserveNotified = false
   let pendingPressure: string | undefined
   let pendingReserve: string | undefined
-  let lastBalance: 'on' | 'off' | undefined
   let calls = 0
   let stretchNotified = false
   let lastDecision = 'last subagent call: none yet'
@@ -323,48 +306,22 @@ export function createCore(config: Config, script: string, session?: string, sav
     return codex === undefined ? Infinity : Math.abs(now - codex.readAt)
   }
 
-  function balance(now: number) {
-    const account = accountWeekState(reading.sevenDay, sevenDayReadAt, now)
-    const accountAhead = account.state === 'ahead' || account.state === 'full'
-    const availableHeadroom = knownHeadroom(codex, config, now)
-    const g = availableHeadroom ?? 0
-    const reckoned = codexSurplus(codex, config, now)
-    const surplus = reckoned?.points
-    const surplusOnAt = reckoned?.onAt
-    const surplusOffAt = reckoned?.offAt
-    const activeSurplus = reckoned !== undefined && reckoned.points >= reckoned.onAt && g >= 0.5 ? reckoned.points : undefined
-    return { account, accountAhead, g, availableHeadroom, surplus, surplusOnAt, surplusOffAt, activeSurplus }
+  function routingInput(now: number) {
+    return { mode, g: knownHeadroom(codex, config, now) ?? 0, headroomProblem: headroomCause(codex, config, now, codexProblem) }
   }
 
-  function mainLoop(now: number, quotas = balance(now)) {
-    const steeringEnabled = mode !== 'off' && (reading.fiveHour?.percentUsed ?? 0) < 90
-    const open = steeringEnabled && quotas.g >= 0.5
+  function mainLoop(now: number) {
+    const open = mode !== 'off' && (reading.fiveHour?.percentUsed ?? 0) < 90 && (knownHeadroom(codex, config, now) ?? 0) >= 0.5
     const limit = familyFact(mainModel, now)
-    const balanceReasons: HandOffReason[] = []
     const reasons: HandOffReason[] = []
     if (open) {
-      if (quotas.accountAhead) balanceReasons.push('account-week')
-      if (quotas.activeSurplus !== undefined) balanceReasons.push('codex-surplus')
-      if (mode === 'always') balanceReasons.push('always')
       if (reading.fiveHour && pressure(state, reading) >= 0.3) reasons.push('pressure')
       if (limit) reasons.push('limit')
-      reasons.push(...balanceReasons)
     }
-    return { steeringEnabled, open, limit, balanceReasons, reasons }
-  }
-
-  function routingPolicy(now: number, earlier: number, quotas: ReturnType<typeof balance>) {
-    const P = pressure(state, reading)
-    const basePressure = earlier >= 2 ? Math.max(P, 0.3) : P
-    const floor: FloorCause | undefined = quotas.accountAhead ? 'account-week'
-      : quotas.activeSurplus !== undefined ? 'codex-surplus' : undefined
-    const input = { mode, g: quotas.g, P: floor ? Math.max(basePressure, 0.3) : basePressure,
-      claudeKnown: reading.fiveHour !== undefined, headroomProblem: headroomCause(codex, config, now, codexProblem) }
-    return { input, basePressure, floor }
+    return { open, limit, reasons }
   }
 
   function status(now: number): string {
-    const quotas = balance(now)
     return statusLine({
       mode,
       limits: views(now).filter(view => view.bucket.family === familyOf(mainModel) && view.bucket.family !== undefined || view.state === 'ahead' || view.state === 'full')
@@ -372,7 +329,6 @@ export function createCore(config: Config, script: string, session?: string, sav
       u: reading.fiveHour?.percentUsed,
       F: forecast(state, reading, now),
       w: reading.sevenDay?.percentUsed,
-      accountAhead: quotas.accountAhead, activeSurplus: quotas.activeSurplus,
       codexPercent: weeklyWindow(codex)?.usedPercent,
       codexAvailable: !!codex?.windows.length,
       codexStale: codex !== undefined && codexAge(now) > CODEX_MAX_AGE,
@@ -383,8 +339,7 @@ export function createCore(config: Config, script: string, session?: string, sav
 
   function takeNotices(now = latestNow ?? 0): Notice[] {
     notifyLimit(now)
-    const quotas = balance(now)
-    const { steeringEnabled, open, limit, balanceReasons, reasons } = mainLoop(now, quotas)
+    const { open, limit, reasons } = mainLoop(now)
     const queued: Notice[] = []
     if (pendingPressure && reasons.includes('pressure')) {
       queued.push({ text: pendingPressure })
@@ -403,22 +358,6 @@ export function createCore(config: Config, script: string, session?: string, sav
       }
     }
     limitNotices = []
-    if (balanceReasons.length && lastBalance !== 'on') {
-      lastBalance = 'on'
-      queued.push({ text: balanceOnText(quotas.account, weeklyWindow(codex), quotas.activeSurplus, mode === 'always'),
-        nudge: { session: session ?? null, kind: 'balance-on', reasons: balanceReasons, calls: null } })
-    } else if (lastBalance === 'on' && steeringEnabled) {
-      const { account, availableHeadroom, surplus, surplusOffAt } = quotas
-      const closeToStop = availableHeadroom !== undefined && availableHeadroom < 0.5
-      // The lower thresholds apply only to withdrawing advice already delivered.
-      const backOnPace = open && !reasons.length && account.state === 'ok' &&
-        account.percent !== undefined && account.line !== undefined && account.percent < account.line + 2 &&
-        surplus !== undefined && surplusOffAt !== undefined && surplus < surplusOffAt
-      if (closeToStop || backOnPace) {
-        lastBalance = 'off'
-        queued.push({ text: balanceOffText(closeToStop, surplusOffAt), nudge: { session: session ?? null, kind: 'balance-off', reasons: [], calls: null } })
-      }
-    }
     return queued
   }
 
@@ -426,10 +365,6 @@ export function createCore(config: Config, script: string, session?: string, sav
     if (resetAtMs !== undefined && Number.isFinite(resetAtMs)) {
       lockoutResetAt = Math.max(lockoutResetAt ?? -Infinity, resetAtMs)
     }
-  }
-
-  function burstCount(now: number): number {
-    return recentStays(stayedCalls, now).length
   }
 
   return {
@@ -441,7 +376,6 @@ export function createCore(config: Config, script: string, session?: string, sav
       background.newConversation(nextSession, savedBackground)
       pendingPressure = undefined
       pendingReserve = undefined
-      lastBalance = undefined
       pressureNotified = false
       reserveNotified = false
       limitNotified.clear()
@@ -477,7 +411,6 @@ export function createCore(config: Config, script: string, session?: string, sav
         pendingReserve = undefined
       }
       reading = nextReading
-      sevenDayReadAt = now
       state = nextState
       if (nextReading.fiveHour) background.measure(nextReading.fiveHour, state, now)
       notifyLimit(now)
@@ -513,15 +446,12 @@ export function createCore(config: Config, script: string, session?: string, sav
     },
 
     route(call, now) {
-      stayedCalls = recentStays(stayedCalls, now)
-      lastStay = undefined
       const eligibility = eligible(call, config)
       const P = pressure(state, reading)
-      const quotas = balance(now)
       const family = subagentFamily(call.model, mainModel)
       const limit = family === undefined ? undefined : fact(familyViews(now).get(family))
-      const earlier = stayedCalls.length
-      const record = (outcome: { eligible: boolean; tier?: Tier; tierReason?: string; handedOff: boolean; reason: string; cause?: FloorCause }): void => {
+      const input = routingInput(now)
+      const record = (outcome: { eligible: boolean; tier?: Tier; tierReason?: string; handedOff: boolean; reason: string }): void => {
         const F = forecast(state, reading, now)
         const age = codexAge(now)
         lastRecord = mode === 'off' ? undefined : {
@@ -529,12 +459,10 @@ export function createCore(config: Config, script: string, session?: string, sav
           main_model: mainModel ?? null, from_subagent: call.agentId !== undefined,
           description: call.description === undefined ? null : Array.from(call.description).slice(0, 100).join(''),
           brief_chars: call.prompt.length, eligible: outcome.eligible, tier: outcome.tier ?? null, tier_reason: outcome.tierReason ?? null,
-          handed_off: outcome.handedOff, reason: outcome.reason, cause: outcome.cause ?? null, burst: earlier,
+          handed_off: outcome.handedOff, reason: outcome.reason,
           pressure: P, five_hour: reading.fiveHour?.percentUsed ?? null,
           forecast: F ?? null, seven_day: reading.sevenDay?.percentUsed ?? null,
-          account_week: quotas.account.percent === undefined ? null : { percent: quotas.account.percent, line: quotas.account.line ?? null, state: quotas.account.state },
-          codex_surplus: quotas.surplus === undefined ? null : Number(quotas.surplus.toFixed(1)),
-          codex_headroom: quotas.g, codex_weekly: weeklyWindow(codex)?.usedPercent ?? null,
+          codex_headroom: input.g, codex_weekly: weeklyWindow(codex)?.usedPercent ?? null,
           codex_age_s: age === Infinity ? null : Math.round(age / 1000),
           limit: limit ? { label: limit.label, percent: limit.percent, state: limit.state } : null, brief_file: null,
         }
@@ -545,55 +473,31 @@ export function createCore(config: Config, script: string, session?: string, sav
         return undefined
       }
       const { tier, reason } = fit(call)
-      const burst = earlier >= 2
-      const { input, basePressure, floor } = routingPolicy(now, earlier, quotas)
       const decision = decide({ tier, ...input })
       if (!decision.handOff || tier === 'C') {
-        if (tier !== 'C') {
-          stayedCalls.push(now)
-          lastStay = now
-        }
         lastDecision = `last subagent call: stayed on Claude (${decision.reason})`
         record({ eligible: true, tier, tierReason: reason, handedOff: false, reason: decision.reason })
         return undefined
       }
-      const cause = tier === 'B' && mode === 'auto' && floor &&
-        !decide({ ...input, tier, P: basePressure }).handOff ? floor : undefined
-      const routeReason = !cause && tier === 'B' && mode === 'auto' && burst && P < 0.3
-        ? `${reason}; burst: ${earlier} earlier subagent calls stayed on Claude in 10 minutes`
-        : reason
-      lastDecision = `last subagent call: handed to Codex (${routeReason})`
-      record({ eligible: true, tier, tierReason: reason, handedOff: true, reason: decision.reason, cause })
-      return { tier, reason: routeReason, ...(cause ? { cause } : {}) }
+      lastDecision = `last subagent call: handed to Codex (${reason})`
+      record({ eligible: true, tier, tierReason: reason, handedOff: true, reason: decision.reason })
+      return { tier, reason }
     },
 
-    // Read right after route(): the time under which that call was counted as staying on Claude.
-    lastStay: () => lastStay,
-
-    // Read right after route(), like lastStay(): the record of that call, or undefined in off mode.
     lastRecord: () => lastRecord,
-
-    // A call that was counted but then refused downstream started no subagent.
-    forgetStay(time) {
-      const index = stayedCalls.lastIndexOf(time)
-      if (index >= 0) stayedCalls.splice(index, 1)
-    },
 
     denial(route, call, cwd, now, decided, briefFile) {
       const { tier, reason } = route
-      const cause = decided.cause ?? undefined
       const delimiter = briefFile === undefined ? heredocDelimiter(call.prompt, now) : undefined
       const dispatchSession = decided.session ?? undefined
       const command = dispatchCommand({
-        script, tier, cause, dir: cwd, write: tier === 'A', worktree: call.isolation === 'worktree', session: dispatchSession,
-        effort: config.effort, model: config.model, codexStopPercent: config.codexStopPercent, timeoutMinutes: config.timeoutMinutes, briefFile, delimiter,
+        script, tier, dir: cwd, write: tier === 'A', worktree: call.isolation === 'worktree', session: dispatchSession,
+        codexStopPercent: config.codexStopPercent, timeoutMinutes: config.timeoutMinutes, briefFile, delimiter,
       })
       const readings = {
-        u: decided.five_hour ?? 0, F: decided.forecast ?? undefined, codexPercent: decided.codex_weekly ?? undefined,
-        account: decided.account_week ? { ...decided.account_week, line: decided.account_week.line ?? undefined } : undefined,
-        surplus: decided.codex_surplus ?? undefined,
+        u: decided.five_hour ?? undefined, F: decided.forecast ?? undefined, codexPercent: decided.codex_weekly ?? undefined,
       }
-      return denyText({ tier, reason, cause, ...readings, command, saved: briefFile !== undefined, delimiter })
+      return denyText({ tier, reason, ...readings, command, saved: briefFile !== undefined, delimiter })
     },
 
     lastDecision: () => lastDecision,
@@ -632,7 +536,6 @@ export function createCore(config: Config, script: string, session?: string, sav
         pendingPressure = undefined
         pendingReserve = undefined
         limitNotices = []
-        lastBalance = undefined
       }
     },
 
@@ -640,31 +543,18 @@ export function createCore(config: Config, script: string, session?: string, sav
 
     describe(now) {
       const age = codexAge(now)
-      const count = burstCount(now)
-      const quotas = balance(now)
-      const { reasons } = mainLoop(now, quotas)
-      const { input } = routingPolicy(now, count, quotas)
+      const input = routingInput(now)
       const cause = input.headroomProblem
       const tiers = (['A', 'B'] as const).map(tier => {
         const decision = decide({ tier, ...input })
         return `tier ${tier} calls: ${decision.handOff ? 'handed to Codex' : `stay on Claude (${decision.reason})`}`
       })
-      const { account, surplus, surplusOnAt } = quotas
-      const week = weeklyWindow(codex)
-      const unavailable = cause ?? (!week ? 'no weekly window' : week.resetsAt === undefined ? 'weekly reset unknown' : 'weekly window has reset')
-      const surplusStatus = surplus === undefined ? `unknown (${unavailable})`
-        : `${Number(surplus.toFixed(1))} points (${quotas.activeSurplus !== undefined ? 'active'
-          : surplus < (surplusOnAt ?? 15) ? 'below activation threshold' : 'headroom below 0.5'})`
       return [
         status(now),
         ...tiers,
         lastDecision,
         background.describe(state, now),
-        `Claude all-models weekly: ${account.percent === undefined ? 'usage unknown' : `${Math.round(account.percent)}% used`}, even pace ${account.line === undefined ? 'unknown' : `${Math.round(account.line)}%`}, ${account.state}`,
-        `Codex weekly surplus: ${surplusStatus}`,
-        reasons.length ? `hand-offs: on (${reasons.join(', ')})` : 'hand-offs: off',
-        `Codex headroom: ${quotas.g}${cause ? ` (${cause})` : ''}`,
-        `eligible calls stayed on Claude in 10 minutes: ${count}`,
+        `Codex headroom: ${input.g}${cause ? ` (${cause})` : ''}`,
         `Codex reading age: ${age === Infinity ? 'never read' : `${Math.round(age / 1000)} seconds`}`,
         ...limitLines(views(now).map(({ bucket, line, state }) => ({
           label: bucket.label, percent: bucket.usedPercent, line, state, ageSeconds: usageAge(now) / 1000,

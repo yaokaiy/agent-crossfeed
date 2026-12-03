@@ -252,7 +252,7 @@ class ChangesTests(CrossfeedCase):
         self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
         argv = json.loads(argv_file.read_text())
         self.assertEqual(argv[1:4], ["exec", "resume", first["codex_thread"]])
-        self.assertEqual(argv[4:8], ["--skip-git-repo-check", "--json", "-c", 'model_reasoning_effort="xhigh"'])
+        self.assertEqual(argv[4:10], ["--skip-git-repo-check", "--json", "-m", "gpt-6.2-sol", "-c", 'model_reasoning_effort="xhigh"'])
         self.assertIn('project_doc_fallback_filenames=["CLAUDE.md"]', argv)
         self.assertNotIn("-s", argv)
         self.assertNotIn("-C", argv)

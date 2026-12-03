@@ -15,12 +15,9 @@ When Claude's 5-hour window fills, you are locked out of Claude until it
 resets. A model's weekly limit, such as Fable's, can run out days early. If
 you also pay for Codex, that quota may be sitting unused at the same moment.
 agent-crossfeed is a Claude Code plugin that hands suitable subagent work to
-the Codex CLI while Codex has room, more of it as Claude's limits fill
-faster. The aim is fewer and later lockouts.
+the Codex CLI while Codex has headroom.
 
-- **Decides each subagent call from the main loop as it starts**, from what the brief asks
-  for, how fast Claude's limits are filling and how much Codex quota is
-  left.
+- **Routes by the brief and available Codex quota.** Eligible implementation, research and review calls go to Codex. Design and front-end judgment stay on Claude.
 - **Tracks each model's weekly limit.** When the main model runs ahead of pace or reaches its limit, Claude gets a reminder to hand off execution if Codex has room.
 - **Keeps you in one conversation.** A hand-off refuses the subagent call
   and gives Claude one command that runs the same brief on Codex; Claude is
@@ -107,6 +104,12 @@ After a write job, Claude is told to run the brief's check through
 `crossfeed.py check`, which records pass or fail, and then to report to you. After a read job
 that succeeded, such as a review, it is told to verify the job's claims and
 record through `crossfeed.py used` whether it used the result.
+
+Fresh jobs select a model and reasoning effort by role and stakes. Routine execution uses
+`gpt-6.2-sol`. Judgment and important work use `gpt-6.2-astra`. Pass `--stakes important`
+when the owner says the work matters, the result will be published, or the work is hard to undo.
+Use `--kind review --artifact ID` to give an artifact one acceptance review and two resumed checks.
+Another review needs the owner’s words in `--owner-ok`. [Dispatcher reference](docs/reference.md#the-dispatcher)
 
 ## Commands and options
 

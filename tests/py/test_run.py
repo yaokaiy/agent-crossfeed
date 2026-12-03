@@ -1,6 +1,6 @@
 import datetime
 import contextlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import io
 import json
 import os
@@ -44,8 +44,6 @@ class JobDirectoryTests(CrossfeedCase):
 class RunTests(CrossfeedCase):
     def test_run_records_cause(self):
         for args, cause in ((["--cause", "limit"], "limit"), ([], None),
-                            (["--cause", "account-week"], "account-week"),
-                            (["--cause", "codex-surplus"], "codex-surplus"),
                             (["--cause", "Ab9-" * 8], "Ab9-" * 8)):
             with self.subTest(cause=cause):
                 result = self.run_job(args)
@@ -101,7 +99,7 @@ class RunTests(CrossfeedCase):
         ):
             crossfeed.append_ledger({"type": "job", "id": "prior-{}-{}-{}".format(status, kind, artifact),
                                      "status": status, "kind": kind, "artifact": artifact})
-        args = ["--kind", "review", "--artifact", "draft.v1_2-3"]
+        args = ["--kind", "review", "--artifact", "draft.v1_2-3", "--owner-ok", "Repeat for this draft"]
         failed = self.run_job(args, mode="fail")
         self.assertEqual(failed.returncode, 1, failed.stderr)
         self.assertEqual(self.records()[-1]["round"], 2)
@@ -114,7 +112,7 @@ class RunTests(CrossfeedCase):
         self.assertEqual((state["artifact"], state["round"]), ("draft.v1_2-3", 2))
 
     def test_concurrent_artifact_rounds_follow_ledger_order(self):
-        args = ["--kind", "review", "--artifact", "draft"]
+        args = ["--kind", "review", "--artifact", "draft", "--owner-ok", "Run both"]
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(self.run_job, [args, args]))
         for result in results:
@@ -254,7 +252,7 @@ class RunTests(CrossfeedCase):
                          env=dict(self.env, FAKE_CODEX=mode, **env), cwd=self.root)
 
     def records(self):
-        return load_crossfeed().read_ledger()
+        return [row for row in load_crossfeed().read_ledger() if row["type"] != "review-start"]
 
     def job_dir(self):
         return self.home / "jobs" / self.records()[-1]["id"]
@@ -266,7 +264,7 @@ class RunTests(CrossfeedCase):
         record, = self.records()
         self.assertEqual(set(record), {
             "v", "type", "ts", "id", "session", "kind", "tier", "dir", "write", "sandbox", "worktree",
-            "effort", "model", "model_source", "cause", "started", "wall_s", "status", "exit", "tokens", "codex_thread",
+            "effort", "model", "model_source", "effort_source", "stakes", "owner_ok", "cause", "started", "wall_s", "status", "exit", "tokens", "codex_thread",
             "codex_edited", "resume_of", "brief_file", "artifact", "round", "role_file", "output_schema",
         })
         self.assertEqual(record["type"], "job")
@@ -314,7 +312,7 @@ class RunTests(CrossfeedCase):
                     self.assertIn("--worktree", argv)
                 else:
                     self.assertIn('model_reasoning_effort="high"', argv)
-                    self.assertNotIn("-m", argv)
+                    self.assertEqual(argv[argv.index("-m") + 1], "gpt-6.2-sol")
 
     def test_fresh_and_resumed_jobs_use_user_permissions_for_both_roles(self):
         argv_file = self.root / "argv.json"
@@ -343,7 +341,7 @@ class RunTests(CrossfeedCase):
         result = self.run_job(args, FAKE_CODEX_ARGV=str(argv_file), **env)
         self.assertEqual(result.returncode, 0, result.stderr)
         argv = json.loads(argv_file.read_text())
-        if model is None or source == "resume":
+        if model is None:
             self.assertNotIn("-m", argv)
         else:
             self.assertEqual(argv[argv.index("-m") + 1], model)
@@ -351,45 +349,218 @@ class RunTests(CrossfeedCase):
         self.assertEqual((record["model"], record["model_source"]), (model, source))
         return record
 
-    def test_model_precedence_by_kind_and_tier(self):
-        astra = "gpt-6.2-astra"
+    def cache(self, *models):
         cache = Path(self.env["CODEX_HOME"]) / "models_cache.json"
-        cache.parent.mkdir()
-        cache.write_text(json.dumps({"models": [{"slug": astra}]}), encoding="utf-8-sig")
-        for kind, tier, model, source in (
-            ("task", "B", None, "codex-default"), ("custom", "B", None, "codex-default"),
-            ("review", "A", astra, "judgment"), ("research", "A", astra, "judgment"),
-            ("subagent", "B", astra, "judgment"), ("subagent", "A", None, "codex-default"),
+        cache.parent.mkdir(exist_ok=True)
+        cache.write_text(json.dumps({"models": [{"slug": slug} for slug in models]}))
+
+    def test_role_stakes_table(self):
+        self.cache("exec-model", "judge-model")
+        env = dict(CROSSFEED_EXECUTION_MODEL="exec-model", CROSSFEED_JUDGMENT_MODEL="judge-model")
+        for kind, tier, judge in (("review", "A", True), ("research", "A", True), ("subagent", "B", True),
+                                  ("subagent", "A", False), ("task", "B", False), ("custom", "B", False)):
+            for important in (True, False):
+                stakes = "important" if important else "routine"
+                args = ["--kind", kind, "--tier", tier] + (["--stakes", stakes] if important else [])
+                with self.subTest(kind=kind, tier=tier, stakes=stakes):
+                    model = "judge-model" if important or judge else "exec-model"
+                    job = self.assert_run_model(args, model, "table", **env)
+                    effort = "xhigh" if important and judge else "high"
+                    self.assertEqual((job["stakes"], job["effort"], job["effort_source"]), (stakes, effort, "table"))
+                    self.assertIn('model_reasoning_effort="{}"'.format(effort),
+                                  json.loads((self.root / "model-argv.json").read_text()))
+
+    def test_missing_slug(self):
+        self.cache("other")
+        for args, var in (([], "EXECUTION"), (["--kind", "review"], "JUDGMENT"),
+                          (["--model", "missing"], "EXECUTION")):
+            argv = self.root / "argv"
+            result = self.run_job(args, FAKE_CODEX_ARGV=str(argv))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(("CROSSFEED_" + var + "_MODEL").encode(), result.stderr)
+            self.assertFalse(argv.exists())
+
+    def test_unreadable_cache(self):
+        cache = Path(self.env["CODEX_HOME"]) / "models_cache.json"
+        cache.mkdir(parents=True)  # open() fails even when tests run with elevated privileges.
+        self.assert_run_model([], "gpt-6.2-sol", "table-unverified")
+        self.assert_run_model(["--kind", "review"], "gpt-6.2-astra", "table-unverified")
+
+    def test_flag_sources_and_resume(self):
+        job = self.assert_run_model(["--model", "custom", "--effort", "max", "--stakes", "important"], "custom", "flag")
+        self.assertEqual((job["effort"], job["effort_source"]), ("max", "flag"))
+        resume = ["--resume", job["id"]]
+        for extra, effort, source in (([], "max", "resume"), (["--effort", "medium"], "medium", "flag")):
+            result = self.assert_run_model(resume + extra, "custom", "resume")
+            self.assertEqual((result["stakes"], result["effort"], result["effort_source"]), ("important", effort, source))
+        for flag, value in (("--model", "custom"), ("--stakes", "important")):
+            refused = self.run_job(resume + [flag, value])
+            self.assertIn(flag.encode(), refused.stderr)
+            self.assertNotEqual(refused.returncode, 0)
+
+    def test_legacy_null_resume(self):
+        load_crossfeed().append_ledger({"type": "job", "id": "legacy", "dir": str(self.root), "model": None,
+                                        "effort": "low", "codex_thread": "thread"})
+        job = self.assert_run_model(["--resume", "legacy"], None, "legacy-unknown")
+        self.assertEqual((job["effort"], job["stakes"]), ("low", "routine"))
+
+    review = ["--kind", "review", "--artifact", "draft"]
+
+    def test_concurrent_fresh_review(self):
+        ready, release = self.root / "ready", self.root / "release"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            launches = [pool.submit(self.run_job, self.review, mode="hold",
+                                    FAKE_CODEX_READY=str(ready), FAKE_CODEX_RELEASE=str(release)) for _ in range(2)]
+            try:
+                finished, running = wait(launches, timeout=10, return_when=FIRST_COMPLETED)
+                self.assertEqual((len(finished), len(running)), (1, 1))
+                refusal = finished.pop().result()
+                self.assertEqual(refusal.returncode, 2)
+                self.assertIn(b"--owner-ok", refusal.stderr)
+                self.assertEqual([r["type"] for r in load_crossfeed().read_ledger()], ["review-start"])
+            finally:
+                release.touch()
+        self.assertTrue(ready.exists())
+        self.assertEqual(running.pop().result().returncode, 0)
+        self.assertEqual([r["type"] for r in load_crossfeed().read_ledger()], ["review-start", "job"])
+
+    def test_third_resume_and_owner_words(self):
+        args = self.review
+        for _ in range(3):
+            result = self.run_job(args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = self.review + ["--resume", self.records()[-1]["id"]]
+        refused = self.run_job(args)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn(b"--owner-ok", refused.stderr)
+        result = self.run_job(args + ["--owner-ok", "  Check before publication  "])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for row in load_crossfeed().read_ledger()[-2:]:
+            self.assertEqual(row["owner_ok"], "Check before publication")
+
+    def successful_review(self, *flags):
+        result = self.run_job(self.review + list(flags))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return self.records()[-1]["id"]
+
+    def test_untagged_resume_cannot_bypass_review_bound(self):
+        root = self.successful_review()
+        first = self.successful_review("--resume", root)
+        self.successful_review("--resume", first)
+
+        self.assertEqual(self.run_job(["--kind", "review"]).returncode, 0)
+        ledger = load_crossfeed().read_ledger()
+        parent = ledger[-1]["id"]
+        exits = []
+        for flags in (["--artifact", "draft"], [], [], []):
+            result = self.run_job(["--kind", "review", "--resume", parent] + flags)
+            exits.append(result.returncode)
+            if result.returncode:
+                break
+            parent = self.records()[-1]["id"]
+        self.assertEqual(exits, [2])
+        self.assertEqual(result.stderr, b"crossfeed: start a fresh tagged review instead\n")
+        self.assertEqual(load_crossfeed().read_ledger(), ledger)
+
+    def test_review_refuses_legacy_chain_labeled_on_resume(self):
+        cf = load_crossfeed()
+        # Before 0.6, a job row recorded the label acquired on resume.
+        for job, parent, artifact, round_number in (
+            ("acceptance", None, "draft", 1), ("check1", "acceptance", "draft", 2),
+            ("check2", "check1", "draft", 3), ("untagged", None, None, None),
+            ("labeled", "untagged", "draft", 4),
         ):
-            with self.subTest(kind=kind, tier=tier):
-                self.assert_run_model(["--kind", kind, "--tier", tier, "--model", ""], model, source)
-        self.assert_run_model(["--kind", "review", "--model", "unlisted"], "unlisted", "flag")
+            cf.append_ledger({"type": "job", "kind": "review", "status": "done", "id": job,
+                              "dir": str(self.root), "resume_of": parent, "artifact": artifact,
+                              "round": round_number, "codex_thread": "old-thread" if job in ("untagged", "labeled")
+                              else "acceptance-thread"})
+        original = cf.read_ledger()
+        parent = "labeled"
+        exits = []
+        for _ in range(4):
+            result = self.run_job(["--kind", "review", "--resume", parent])
+            exits.append(result.returncode)
+            if result.returncode == 0:
+                parent = self.records()[-1]["id"]
+        self.assertEqual(exits, [2, 2, 2, 2])
+        message = b"crossfeed: start a fresh tagged review instead\n"
+        self.assertEqual(result.stderr, message)
+        override = self.run_job(self.review + ["--resume", parent, "--owner-ok", "Check again"])
+        self.assertEqual((override.returncode, override.stderr), (2, message))
+        self.assertEqual(cf.read_ledger(), original)
 
-    def test_judgment_model_requires_a_readable_cache_and_listed_slug(self):
-        cache = Path(self.env["CODEX_HOME"]) / "models_cache.json"
-        cache.parent.mkdir()
-        for content in (None, b"", b"{", b"\xff", b"[]", b"{}", b'{"models":[]}',
-                        b'{"models":{"slug":"gpt-6.2-astra"}}',
-                        b'{"models":["gpt-6.2-astra",{},{"slug":"other"}]}'):
-            with self.subTest(content=content):
-                if content is not None:
-                    cache.write_bytes(content)
-                self.assert_run_model(["--kind", "review"], None, "codex-default")
-        cache.unlink()
-        cache.mkdir()  # An unreadable cache even when tests run as root.
-        self.assert_run_model(["--kind", "research"], None, "codex-default")
+    def test_review_resume_from_task_root(self):
+        for flags in ([], ["--artifact", "draft"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.run_job(["--kind", "task"] + flags).returncode, 0)
+                parent = self.records()[-1]["id"]
+                result = self.run_job(["--kind", "review", "--resume", parent])
+                if flags:
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stderr, b"crossfeed: start a fresh tagged review instead\n")
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIsNone(self.records()[-1]["artifact"])
 
-    def test_judgment_model_override_disable_and_resume(self):
-        cache = self.root / ".codex" / "models_cache.json"
-        cache.parent.mkdir()
-        cache.write_text('{"models":[{"slug":"override"},{"slug":"gpt-6.2-astra"}]}')
-        env = {"CODEX_HOME": "", "HOME": str(self.root)}
-        args = ["--kind", "review"]
-        first = self.assert_run_model(args, "override", "judgment", CROSSFEED_JUDGMENT_MODEL="override", **env)
-        self.assert_run_model(args, None, "codex-default", CROSSFEED_JUDGMENT_MODEL="", **env)
-        self.assert_run_model(args, None, "codex-default", CROSSFEED_JUDGMENT_MODEL="missing", **env)
-        cache.unlink()
-        self.assert_run_model(["--resume", first["id"]], "override", "resume", **env)
+    def test_timed_out_review_bounds_resumes(self):
+        result = self.run_job(self.review + ["--timeout", "0.02"], mode="hold",
+                              FAKE_CODEX_READY=str(self.root / "ready"), FAKE_CODEX_RELEASE=str(self.root / "release"))
+        self.assertEqual(result.returncode, 124, result.stderr)
+        root = self.records()[-1]
+        self.assertTrue(root["codex_thread"])
+        first = self.successful_review("--resume", root["id"])
+        second = self.successful_review("--resume", first)
+        refused = self.run_job(self.review + ["--resume", second])
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn(b"--owner-ok", refused.stderr)
+        self.successful_review()  # The timed-out root did not consume the fresh review.
+
+    def test_older_review_bounds_resumes(self):
+        older = self.successful_review()
+        newer = self.successful_review("--owner-ok", "Review the new scope")
+        first = self.successful_review("--resume", older)
+        self.successful_review("--resume", first)
+        refused = self.run_job(self.review + ["--resume", older])
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn(b"--owner-ok", refused.stderr)
+        self.successful_review("--resume", newer)
+
+    def test_latest_fresh_review_chain(self):
+        older = self.successful_review()
+        latest = self.successful_review("--owner-ok", "Review the revised scope")
+        self.successful_review("--resume", older)
+        followup = self.successful_review("--resume", latest, "--kind", "task")
+        check = self.successful_review("--resume", followup)
+        self.successful_review("--resume", check)
+        result = self.run_job(self.review + ["--resume", latest])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"--owner-ok", result.stderr)
+
+    def test_invalid_owner_words(self):
+        for text in ("", "  ", "x" * 501):
+            result = self.run_job(self.review + ["--owner-ok", text])
+            self.assertEqual(result.returncode, 2)
+        self.assertEqual(load_crossfeed().read_ledger(), [])
+
+    def test_failed_review_releases_slot(self):
+        self.assertEqual(self.run_job(self.review, mode="fail").returncode, 1)
+        self.assertEqual(self.run_job(self.review).returncode, 0)
+
+    def test_expired_review_start(self):
+        cf = load_crossfeed()
+        row = {"type": "review-start", "id": "orphan", "kind": "review", "artifact": "draft",
+               "resume_of": None, "timeout": 1, "start_time": time.time() - 650}
+        cf.append_ledger(row)
+        self.assertIn(b"--owner-ok", self.run_job(self.review).stderr)
+        row["start_time"] -= 20
+        cf.append_ledger(row)
+        self.assertEqual(self.run_job(self.review).returncode, 0)
+
+    def test_untagged_reviews(self):
+        for _ in range(3):
+            self.assertEqual(self.run_job(["--kind", "review"]).returncode, 0)
+        self.assertTrue(all(row["type"] == "job" for row in load_crossfeed().read_ledger()))
+        self.assertEqual(self.run_job(self.review).returncode, 0)
 
     def test_empty_brief_is_usage_error(self):
         for brief in (b"", b"  \r\n"):

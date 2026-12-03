@@ -1,9 +1,7 @@
-export type Mode = 'auto' | 'always' | 'off'
+export type Mode = 'auto' | 'off'
 
 export type Config = {
   mode: Mode
-  effort: string
-  model: string
   eligibleTypes: string[]
   stretchCalls: number
   codexStopPercent: number
@@ -13,8 +11,6 @@ export type Config = {
 
 export const DEFAULTS: Config = {
   mode: 'auto',
-  effort: 'high',
-  model: '',
   eligibleTypes: ['general-purpose', 'claude'],
   stretchCalls: 12,
   codexStopPercent: 85,
@@ -29,9 +25,7 @@ function positiveNumber(value: unknown, fallback: number): number {
 export function toConfig(options: Record<string, unknown> | undefined): Config {
   const values = options ?? {}
   return {
-    mode: values.mode === 'auto' || values.mode === 'always' || values.mode === 'off' ? values.mode : DEFAULTS.mode,
-    effort: typeof values.effort === 'string' ? values.effort : DEFAULTS.effort,
-    model: typeof values.model === 'string' ? values.model : DEFAULTS.model,
+    mode: values.mode === 'off' ? 'off' : 'auto',
     eligibleTypes: typeof values.eligibleTypes === 'string'
       ? values.eligibleTypes.split(',').map(type => type.trim()).filter(type => type.length > 0)
       : [...DEFAULTS.eligibleTypes],

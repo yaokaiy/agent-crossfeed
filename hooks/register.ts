@@ -349,7 +349,7 @@ export const register: Register = (on, options) => {
     session = await $.session.id()
     core = createCore(config, script, session, await loadBackground($, backgroundIO.writes, session))
     conversationChanged = false
-    await $.command.register({ name: 'crossfeed', description: 'Show crossfeed status, report or change routing mode.', argumentHint: '[status|report|auto|always|off]' })
+    await $.command.register({ name: 'crossfeed', description: 'Show crossfeed status, report or change routing mode.', argumentHint: '[status|report|auto|off]' })
     const now = await clock($)
     lastProbeAt = -Infinity
     lastUsageProbeAt = -Infinity
@@ -442,7 +442,6 @@ export const register: Register = (on, options) => {
     const decidedAt = await clock($)
     const route = core.route(e, decidedAt)
     // Read before any await: an overlapping call may decide in the meantime.
-    const stay = core.lastStay()
     const record = core.lastRecord()
     const decision = core.lastDecision()
     // The decision may rest on readings newer than the ones the status line was drawn from.
@@ -452,9 +451,7 @@ export const register: Register = (on, options) => {
       // The record is written while the subagent starts, not before it.
       const written = record ? recordEvent($, script, { type: 'decision', ...record }) : undefined
       try {
-        const ran = await next(e)
-        if (ran.deny !== undefined && stay !== undefined) core.forgetStay(stay)
-        return ran
+        return await next(e)
       } finally {
         await written
       }
@@ -550,11 +547,11 @@ export const register: Register = (on, options) => {
     if (args === '' || args === 'status') return { text: core.describe(now) }
     if (args === 'report') return { text: (await $.process.run(['python3', '-I', script, 'report'])).stdout }
     if (args === 'auto' || args === 'always' || args === 'off') {
-      mode = args
-      core.setMode(args)
+      mode = args === 'off' ? 'off' : 'auto'
+      core.setMode(mode)
       await showStatus($, core, now)
-      return { text: `crossfeed mode: ${args} (this session)` }
+      return { text: `crossfeed mode: ${mode} (this session)` }
     }
-    return { text: 'usage: /crossfeed [status|report|auto|always|off]' }
+    return { text: 'usage: /crossfeed [status|report|auto|off]' }
   }).catch(failOpen)
 }

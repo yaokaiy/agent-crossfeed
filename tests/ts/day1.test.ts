@@ -9,7 +9,6 @@ const MINUTE = 60000
 const BASE = 1794902400000
 const RESET = BASE + 300 * MINUTE
 const B = { prompt: 'Research the protocol and report the supported vendors with sources. '.repeat(4) }
-const A = { prompt: 'Implement the parser and run pytest tests/test_parser.py. '.repeat(4) }
 const reading = (percentUsed = 2, resetsAt = RESET) => ({ fiveHour: { percentUsed, resetsAt } })
 const codex = (): CodexReading => ({ windows: [{ minutes: 10080, usedPercent: 24 }], limitReached: false, readAt: BASE })
 
@@ -57,68 +56,6 @@ test('status distinguishes unavailable and stale at the exact freshness boundary
   expect(core.status(BASE + 15 * MINUTE + 1).includes('codex wk 24% stale')).toBe(true)
 })
 
-for (const lockout of [false, true]) {
-  test(`seven research calls in 73 seconds, previous lockout ${lockout}`, async () => {
-    const core = createCore(DEFAULTS, '/plugin/crossfeed.py')
-    if (lockout) core.setLockout(BASE)
-    core.setCodex(codex())
-    for (const [index, seconds] of [0, 10, 20, 31, 44, 59, 73].entries()) {
-      const now = BASE + seconds * 1000
-      core.measure(reading(), now)
-      const route = core.route(B, now)
-      expect(route !== undefined).toBe(lockout || index >= 2)
-      if (!lockout && index >= 2) {
-        expect(route?.reason.includes('burst')).toBe(true)
-        expect(route?.reason.includes('2 earlier subagent calls')).toBe(true)
-        expect(core.lastDecision().includes(route!.reason)).toBe(true)
-        expect(core.denial(route!, B, '/project', now, core.lastRecord()!).includes(route!.reason)).toBe(true)
-      }
-    }
-    expect(core.describe(BASE + 73000).includes(`eligible calls stayed on Claude in 10 minutes: ${lockout ? 0 : 2}`)).toBe(true)
-    if (!lockout) {
-      expect(core.takeNotices()).toEqual([])
-      for (let i = 0; i < 20; i++) expect(core.toolCall('Bash')).toBe(undefined)
-    }
-  })
-}
-
-for (const extra of [0, 1]) {
-  test(`burst counts calls at ten minutes plus ${extra} ms`, async () => {
-    const core = createCore(DEFAULTS, '/plugin/crossfeed.py')
-    core.measure(reading(), BASE)
-    core.setCodex(codex())
-    core.route(B, BASE)
-    core.route(B, BASE)
-    expect(core.route(B, BASE + 10 * MINUTE + extra) !== undefined).toBe(extra === 0)
-  })
-}
-
-test('tier C and ineligible calls do not contribute to a burst; tier A stays do', async () => {
-  const core = createCore(DEFAULTS, '/plugin/crossfeed.py')
-  core.measure(reading(), BASE)
-  core.setCodex(codex())
-  for (const call of [{ prompt: 'short' }, { ...B, agentId: 'child' }, { ...B, subagent_type: 'Explore' }]) core.route(call, BASE)
-  expect(core.route(B, BASE)).toBe(undefined)
-  core.setCodex({ ...codex(), windows: [{ minutes: 10080, usedPercent: 84 }] })
-  expect(core.route(A, BASE)).toBe(undefined)
-  core.setCodex(codex())
-  expect(core.route(B, BASE)?.reason.includes('burst')).toBe(true)
-})
-
-for (const mode of ['auto', 'off', 'always'] as const) {
-  test(`burst respects ${mode} and unavailable Codex`, async () => {
-    const core = createCore({ ...DEFAULTS, mode }, '/plugin/crossfeed.py')
-    core.measure(reading(), BASE)
-    for (let i = 0; i < 7; i++) {
-      expect(core.route(B, BASE + i * 1000)).toBe(undefined)
-      expect(core.lastDecision().includes(mode === 'off' ? 'crossfeed is off' : 'no Codex reading')).toBe(true)
-    }
-    core.setCodex(codex())
-    expect(core.route(B, BASE + 8000) !== undefined).toBe(mode !== 'off')
-    if (mode === 'always') expect(core.lastDecision().includes('burst')).toBe(false)
-  })
-}
-
 for (const [delta, expected] of [[-5 * MINUTE - 1, 0], [-5 * MINUTE, 0.3], [120 * MINUTE - 1, 0.3], [120 * MINUTE, 0], [-300 * MINUTE, 0]] as const) {
   test(`lockout window-start delta ${delta}`, async () => {
     expect(updatePressure(INITIAL_PRESSURE, reading(), BASE, BASE - delta).p).toBe(expected)
@@ -140,7 +77,7 @@ test('session lockout seeds only the next window and newer known reset wins', as
   core.measure(reading(2), BASE + MINUTE)
   expect(core.status(BASE + MINUTE).endsWith('· pressure 0')).toBe(true)
   core.setCodex(codex())
-  expect(core.route(B, BASE + MINUTE)).toBe(undefined)
+  expect(core.route(B, BASE + MINUTE)?.tier).toBe('B')
   core.setLockout(BASE - 300 * MINUTE)
   core.setLockout(undefined)
   core.measure(reading(2, RESET + 300 * MINUTE), RESET)
@@ -185,30 +122,6 @@ test('readings that lose their reset time do not keep the start after a lockout'
   expect(state.p).toBe(0)
 })
 
-test('a counted call that is refused downstream is forgotten, and only that call', async () => {
-  const core = createCore(DEFAULTS, '/plugin/crossfeed.py')
-  core.measure(reading(), BASE)
-  core.setCodex(codex())
-  expect(core.lastStay()).toBe(undefined)
-  for (const now of [BASE, BASE + 1000]) {
-    expect(core.route(B, now)).toBe(undefined)
-    expect(core.lastStay()).toBe(now)
-    core.forgetStay(now)
-  }
-  core.forgetStay(BASE + 5)
-  for (const call of [{ prompt: 'short' }, { ...B, subagent_type: 'Explore' }]) {
-    core.route(call, BASE + 2000)
-    expect(core.lastStay()).toBe(undefined)
-  }
-  expect(core.route(B, BASE + 3000)).toBe(undefined)
-  expect(core.route(B, BASE + 3000)).toBe(undefined)
-  core.forgetStay(BASE + 3000)
-  expect(core.describe(BASE + 3000).includes('eligible calls stayed on Claude in 10 minutes: 1')).toBe(true)
-  expect(core.route(B, BASE + 4000)).toBe(undefined)
-  expect(core.route(B, BASE + 5000)?.reason.includes('burst')).toBe(true)
-  expect(core.lastStay()).toBe(undefined)
-})
-
 for (const [name, value, cause] of [
   ['limit', { ...codex(), limitReached: true }, 'Codex reported its limit (app server down)'],
   ['weekly', { ...codex(), windows: [{ minutes: 10080, usedPercent: 91 }] }, 'Codex weekly use is 91% (app server down)'],
@@ -249,21 +162,18 @@ for (const [early, expected] of [[5 * MINUTE, 0.3], [5 * MINUTE + 1, 0], [60 * M
   })
 }
 
-test('a clock that goes back does not keep a burst or a Codex reading alive', async () => {
+test('a clock that goes back expires a Codex reading', async () => {
   const core = createCore(DEFAULTS, '/plugin/crossfeed.py')
   core.measure(reading(), BASE)
   core.setCodex(codex())
   core.route(B, BASE)
   core.route(B, BASE)
   const earlier = BASE - 60 * MINUTE
-  expect(core.describe(earlier).includes('eligible calls stayed on Claude in 10 minutes: 0')).toBe(true)
   expect(core.codexAge(earlier)).toBe(60 * MINUTE)
   expect(core.status(earlier).includes('codex wk 24% stale')).toBe(true)
   expect(headroomCause(codex(), DEFAULTS, earlier)).toBe('Codex reading is dated 60 minutes ahead of the clock')
   expect(core.route(B, earlier)).toBe(undefined)
   expect(core.lastDecision().includes('ahead of the clock')).toBe(true)
-  // With a reading taken on the new clock the earlier calls still do not count.
   core.setCodex({ ...codex(), readAt: earlier }, undefined, earlier)
-  expect(core.route(B, earlier)).toBe(undefined)
-  expect(core.lastDecision().includes('pressure is low')).toBe(true)
+  expect(core.route(B, earlier)?.tier).toBe('B')
 })

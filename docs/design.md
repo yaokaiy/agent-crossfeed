@@ -93,9 +93,9 @@ characters of the brief.
 
 | Tier | Rule | Handed to Codex |
 | --- | --- | --- |
-| C | the brief is under 100 characters; or the head contains one of the words design, architect…, ux, ui, frontend / front-end / front end, css, styling, layout, look and feel, naming, brainstorm… | never |
-| A | the brief contains a check command (`pytest`, `unittest`, `npm test`, `pnpm test`, `yarn test`, `cargo test`, `go test`, `make test`, `make check`, `tox`, `jest`, `vitest`, `mvn test`, `gradle test`, `ctest`, `rspec`, `claude plugin test`) and the head or brief contains one of implement…, refactor…, migrat…, rename, port, convert, fix… failing / broken, make … pass, reproduc…, bisect, triage, log(s), flaky, upgrade, bump | when headroom is at least 0.5 |
-| B | every other eligible call: research, reading code, review, implementation without a recognised check command | when pressure is at least 0.3 and headroom is above 0 |
+| C | the head contains one of the words design, architect…, ux, ui, frontend / front-end / front end, css, styling, layout, look and feel, naming, brainstorm… | never |
+| A | the brief contains a check command (`pytest`, `unittest`, `npm test`, `pnpm test`, `yarn test`, `cargo test`, `go test`, `make test`, `make check`, `tox`, `jest`, `vitest`, `mvn test`, `gradle test`, `ctest`, `rspec`, `claude plugin test`) and the head or brief contains one of implement…, refactor…, migrat…, rename, port, convert, fix… failing / broken, make … pass, reproduc…, bisect, triage, log(s), flaky, upgrade, bump | when headroom is positive |
+| B | every other eligible call: research, reading code, review, implementation without a recognised check command | when headroom is positive |
 
 Why these tiers. Published agentic coding benchmarks, a study of agents
 whose requirements change during a run, a study of cross-model code review,
@@ -150,23 +150,6 @@ is not.
 - Claude's weekly use `w` adds `b = 0.25 * clamp((w - 75) / 15, 0, 1)`.
   Pressure is `P = max(p, b)`.
 
-The all-models week also has a pace of its own. Its even-pace line is
-`L = 100 * clamp(1 - (reset - now) / 7 days, 0, 1)`. The week is full
-at 100% used, ahead at `w >= L + 5` or `w >= 90`, and on pace otherwise.
-The state is unknown if the latest applied usage reading omits the week,
-the reset is missing or has passed, or the reading was applied more than
-5 minutes ahead of the current clock. Within the same week there is no
-other age limit. An older percentage is a lower bound on use.
-
-The controller sees only usage that has been reported, and a subagent's
-usage arrives minutes after it starts. Several subagents started together
-can use most of a window before `p` moves. So calls are counted as well:
-when 2 eligible tier A or B calls have stayed on Claude in the last 10
-minutes of the session, the next call is decided with `P` taken as at least
-0.3. A call that something else then refuses, so that no subagent starts,
-is taken out of the count when the refusal arrives. A burst affects only
-subagent decisions.
-
 ### 4. Headroom: how much Codex quota is left?
 
 `g` is 1 while Codex's use is low and falls to 0 as it nears the window's
@@ -194,18 +177,7 @@ reported limit, an empty set of current windows gives unknown headroom.
 A missing reading or one dated more than 15 minutes from now also gives
 unknown headroom. Routing uses 0 for unknown headroom.
 
-For the surplus, take the longest Codex window over 360 minutes. It needs
-a future reset, a reading within 15 minutes of now and no reported limit.
-With `length` and `left` as above, the surplus in percentage points is
-`fine(100 * (length - left) / length - usedPercent)`: how far use is below
-an even pace that reaches 100% at the reset. With `f = left / length`, it
-turns on at `fine(min(15, S * left / length / 2))`, that is
-`min(15, S * f / 2)` points, so the closer the reset, the smaller a surplus
-has to be to count. It is active when it reaches that
-and `g >= 0.5`. At 92.3% of the window elapsed (`f` 0.077) and 40% used,
-the surplus is about 52.3 points and turns on at about 3.3.
-
-The stop, the headroom, the surplus and its thresholds are computed from
+The stop and headroom are computed from
 whole milliseconds and rounded with `fine`, to a millionth of a
 percentage point, before they are compared or shown. The hook and `run`
 use the same operations in the same order, so they draw the same stop for
@@ -276,17 +248,9 @@ both require the main-loop headroom and reserve checks below.
 
 ### The decision
 
-**Subagents.** An eligible call stays in `off` mode or at zero headroom.
-It also stays without a 5-hour reading. Tier C always stays. Mode `always`
-hands off the remaining calls. In `auto`, tier A goes at `g >= 0.5` and
-tier B at `P >= 0.3`. A burst, the all-models week ahead or full, or
-an active Codex surplus can each raise effective pressure to 0.3.
-
-To attribute a tier B hand-off in `auto`, crossfeed asks whether pressure
-and the burst alone would have handed it off, keeping the usual 5-hour
-reading requirement. If the call would have stayed, the first applicable
-cause is `account-week` or `codex-surplus`, in that order.
-The command passes it as `--cause`. Other hand-offs have no recorded cause.
+**Subagents.** In `auto`, eligible tier A and B calls go to Codex whenever
+`g > 0`, including before a Claude usage reading arrives. Tier C stays on
+Claude. Mode `off` disables hand-offs.
 
 **Background admission.** Outside `off`, crossfeed refreshes Claude usage at
 every agent start. It refuses
@@ -316,36 +280,6 @@ or ordinary prompt. Mode `off` disables this protection.
 
 - `pressure` when there is a 5-hour reading and `P >= 0.3`
 - `limit` when the main model's family is ahead or full
-- `account-week` when the all-models week is ahead or full
-- `codex-surplus` when the surplus is active
-- `always` in that mode
-
-A missing 5-hour reading leaves the reserve inactive. The other reasons
-can still turn on main-loop hand-offs. The status line marks the all-models
-week `ahead` for both ahead and full, and shows the active Codex surplus
-rounded down to whole points. `/crossfeed status` shows the account-week
-state and pace, surplus or reason it is unavailable, and current hand-off
-reasons. The tier lines show the current subagent routing decision.
-
-The pressure and family notices use their own reasons. An all-models
-week ahead or full, active surplus or `always` produces a balance-on
-notice unless the conversation already received one as its last balance
-notice. It names the applicable facts. At the start of each task, before
-the first command, Claude is asked to give Codex execution with a checkable
-result. Examples include fixing failing tests, a change across several
-files, three or more dependent shell steps, and searches across many files.
-Claude keeps the conversation, design and UX decisions, steps requiring
-Claude-only tools and edits under about 20 lines. The brief gives the
-goal, prior decisions, paths, constraints, check and expected answer.
-
-After a balance-on notice, known headroom below 0.5 triggers balance-off.
-With enough headroom, balance-off requires all reasons to have cleared,
-an `ok` account week below `L + 2` and a known surplus below two thirds
-of the points it turns on at (10 when that is 15).
-These lower thresholds apply only to withdrawing the notice. Unknown
-readings alone leave the last notice in place. Balance-off asks Claude
-to do execution itself unless a subagent call is refused. Selecting
-`off` clears the remembered balance notice silently.
 
 The stretch reminder fires once per ordinary user prompt, on the first
 counted main-loop tool result at or after `stretchCalls` (default 12)
@@ -356,9 +290,8 @@ command. Refused calls and tools run by a subagent do not count.
 At 90% of the 5-hour window, reserve takes precedence at delivery. Claude
 gets the reserve notice once per window and is asked to finish the current
 step, keep a hand-off note and start no new autonomous work. Pressure,
-family, balance and stretch advice is suppressed while in reserve.
-Subagent admission uses its own rules above. Pressure, reserve, family and
-balance notices can arrive with a main-loop tool result or an ordinary
+family and stretch advice is suppressed while in reserve.
+Subagent admission uses its own rules above. Pressure, reserve and family notices can arrive with a main-loop tool result or an ordinary
 user prompt. A refused tool call, slash command or meta prompt does not
 carry them. Prompt submission uses the readings already held.
 
@@ -372,8 +305,8 @@ session id. Readings and the pressure state are kept.
 1. The plugin saves the subagent's brief to a file through the dispatcher
    (`crossfeed.py stash`).
 2. It refuses the subagent call. The refusal text holds the tier, the
-   reason for the hand-off and one command to run. The explanation uses the readings from
-   the decision, including the weekly figures when they caused the hand-off.
+   reason for the hand-off and one command to run. The explanation uses the
+   Claude and Codex readings available at the time of the decision.
 3. The main agent starts that command as a background shell command and is
    notified when it exits. Waiting costs no model turns.
 4. The dispatcher runs `codex exec` on the brief and prints the result,
@@ -393,7 +326,7 @@ the brief on standard input through a quoted heredoc whose delimiter is
 checked to be absent from the brief.
 
 The system-prompt section depends only on the script path and configured
-stop in `auto` and `always`. In `off` the hook omits it. Live readings
+stop in `auto`. In `off` the hook omits it. Live readings
 appear in refusals and notices.
 ## The dispatcher
 
@@ -429,17 +362,15 @@ plugin.
   asked to work inside the workspace and run the brief's check. Ordinary runs request at most 40
   lines with the conclusion, evidence and what is not done. A `--json`
   run requests the answer format specified by the brief.
-- **Effort.** Reasoning effort defaults to `high` and is an option.
-- **Model.** On a fresh job, a nonempty `--model` wins. Otherwise
-  `--kind review`, `--kind research` and `--kind subagent --tier B` use
-  `gpt-6.2-astra` if it appears under `models[].slug` in
-  `$CODEX_HOME/models_cache.json` (default directory `~/.codex`).
-  `CROSSFEED_JUDGMENT_MODEL` replaces the slug, and an empty value
-  disables the choice. If the slug is absent, the cache is unreadable
-  or malformed, or the work is another kind (default `task`), Codex uses
-  its own default. A resume keeps the prior model selection and rejects
-  `--model`. To try another model after Codex rejects a cached model,
-  start a fresh job with `--model`.
+- **Model and effort.** Routine execution uses `gpt-6.2-sol` at high effort.
+  Reviews, research and tier B subagents judge and use `gpt-6.2-astra`.
+  `--stakes important` selects Astra for execution too and raises judgment
+  effort to xhigh. `CROSSFEED_EXECUTION_MODEL` and `CROSSFEED_JUDGMENT_MODEL`
+  replace the Sol and Astra slugs respectively. Fresh jobs pass the selected
+  model explicitly. A readable model cache must list it. With an unreadable
+  cache the dispatcher still passes the slug. Explicit `--model` and
+  `--effort` win. Resumes keep the prior stakes and model and inherit effort
+  unless the caller supplies an effort override.
 - **Launch guard.** After validating the brief and arguments, `run`
   reads quota before allocating a job directory, including for a resume.
   A missing reading or one dated more than 5 minutes ahead prints a quota
@@ -507,21 +438,15 @@ plugin.
   before it started a job, has no link. `lockout --last` prints the
   reset time of the newest 5-hour lockout that has one. `run --cause
   <word>` stores why a job was handed off.
-  Decisions include `account_week` (percent, even-pace line and state) and
-  `codex_surplus` in points to one decimal, with null for missing data.
   Jobs record a boolean `write` role, which a resume inherits. For
   older rows without `write`, `sandbox: "workspace-write"` identifies a
   write job. The role also determines which jobs count toward result use.
-  Jobs record the selected model (null for the Codex default) and
-  `model_source` (`flag`, `judgment`, `codex-default` or `resume`).
-  A resume copies the earlier model field and continues the Codex thread
-  without passing a new model flag.
+  Jobs record stakes, model, effort and the sources of both selections.
+  A legacy resume without a recorded model omits the model flag.
   A `stop` line records the session, kind, tier, prior job on a resume,
   reason and longest counted weekly window's use when available. The
-  plugin sends `record` a JSON line of type `nudge` for each delivered
-  `balance-on`, `balance-off` or `stretch`. The line records the session,
-  kind, reasons and the call count (null for balance notices). Writes are
-  best effort on both prompt and tool-result delivery.
+  plugin sends `record` a nudge row with the session, reasons and call count
+  when it delivers a stretch reminder.
   The same command accepts routing decisions, agent starts and breaker outcomes.
 - **Claude usage.** `claude-usage` reads model-scoped weekly limits as
   section 5 says. It finds Claude Code through `$CROSSFEED_CLAUDE`, then
@@ -537,6 +462,13 @@ error, 75 launch stopped or Codex usage limit, 124 timeout, 127 Codex not
 found, 130 for an interrupt handled during an allocated job.
 
 ### Artifact rounds and receipts
+
+Before launching a tagged review, crossfeed locks the ledger, counts completed and
+in-flight reviews, and reserves the new job ID with a start row. Each artifact gets
+one fresh review. Each fresh review roots its own chain of up to two checks. A failed job
+releases its slot and any recorded thread can still be resumed. An unmatched start expires after its execution timeout plus ten
+minutes. Further launches need `--owner-ok` with 1–500 trimmed characters. The start
+and end rows retain that text. Untagged reviews proceed without a reservation.
 
 Job records store `artifact` and `round`, both null for an unlabelled job.
 For a labelled job, the dispatcher assigns the round under the ledger lock
@@ -595,13 +527,12 @@ the original event continue.
 - **agent starts** by origin and outcome, and **breaker stops**. These counts are unavailable until background events have been recorded.
 - **read job results used**: how many successful read jobs the model
   rated as used, partly used or not used, and how many it did not rate;
-- **jobs handed off by cause**, including the all-models week and Codex surplus. Only fresh jobs count. A resume inherits the cause.
+- **jobs handed off by cause**, for historical attribution. Only fresh jobs count. A resume inherits the cause.
 - **jobs by model** counts all recorded jobs, including resumes. A missing
   model name counts under `Codex default`.
 - **launches stopped at the Codex stop** counts guard refusals. These
   launches have no job record.
-- **nudges** counts balance-on notices, balance-off notices and stretch
-  reminders separately.
+- **nudges** includes historical notices and current stretch reminders.
 
 Compare a week with crossfeed against a week without. Time locked out
 should fall; most checked jobs should pass their first check in each tier;
@@ -615,9 +546,7 @@ change the options or open an issue with the numbers.
   cost in Claude usage.
 - Astra's weight in the Codex weekly allowance has yet to be measured.
   How often Claude follows the start-of-task rule is also unknown.
-- The 5-point all-models pace margin, the surplus threshold
-  `min(15, codexStopPercent * f / 2)`, and the reserve that shrinks with
-  time remaining are judgment calls. Concurrent launches can each pass the
+- The reserve that shrinks with time remaining is a judgment call. Concurrent launches can each pass the
   guard before either job's usage appears in a reading, and near the reset
   the stop leaves little room for that overshoot.
 - Switching to or from `off` changes the next composed prompt and may
@@ -632,12 +561,7 @@ change the options or open an issue with the numbers.
   poor result.
 - Claude's reading comes from its last API response and Codex's from its
   app server, with a session-log fallback. Unknown Codex headroom blocks
-  hand-offs to Codex. A subagent hand-off also requires a five-hour reading. Weekly signals or `always`
-  can still prompt main-loop hand-offs with sufficient headroom.
-  Standalone `run` proceeds on unknown quota.
-- Calls are counted per session. Subagents started from two sessions at
-  the same time are not seen as one burst, and subagents that are already
-  running cannot be moved.
+  hand-offs to Codex. Standalone `run` proceeds on unknown quota.
 - The breaker acts on this conversation's registered tasks. Claude Code
   exposes no admission event for some forked skills. Usage reports can
   lag behind requests already in flight.

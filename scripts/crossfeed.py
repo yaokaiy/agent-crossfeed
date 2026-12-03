@@ -9,6 +9,7 @@ from functools import partial
 import hashlib
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import re
@@ -372,8 +373,8 @@ def read_ledger() -> list:
     return records
 
 
-def _last_job(job_id):
-    return next((record for record in reversed(read_ledger()) if isinstance(record, dict)
+def _last_job(records, job_id):
+    return next((record for record in reversed(records) if isinstance(record, dict)
                  and record.get("type") == "job" and record.get("id") == job_id), None)
 
 
@@ -832,10 +833,10 @@ def _codex_command(args, job_dir, resume_thread, codex_bin):
         command = [codex_bin, "exec", "resume", resume_thread, "--skip-git-repo-check", "--json"]
     else:
         command = [codex_bin, "exec", "--skip-git-repo-check", "--json", "-C", args.dir]
-        if args.model:
-            command.extend(["-m", args.model])
         if args.worktree:
             command.append("--worktree")
+    if args.model:
+        command.extend(["-m", args.model])
     command.extend(["-c", 'model_reasoning_effort="{}"'.format(args.effort),
                     "-c", 'project_doc_fallback_filenames=["CLAUDE.md"]', "-o", str(job_dir / "result.md")])
     if args.output_schema is not None:
@@ -992,20 +993,33 @@ def changes(before: dict, after: dict) -> dict:
     }
 
 
-def _judgment_model():
-    slug = os.environ.get("CROSSFEED_JUDGMENT_MODEL", "gpt-6.2-astra")
-    if not slug:
-        return None
+def _fresh_model(args):
+    judge = args.kind in ("review", "research") or (args.kind == "subagent" and args.tier == "B")
+    premium = judge or args.stakes == "important"
+    variable = "CROSSFEED_JUDGMENT_MODEL" if premium else "CROSSFEED_EXECUTION_MODEL"
+    explicit = args.model is not None
+    if not explicit:
+        args.model = os.environ.get(variable, "gpt-6.2-astra" if premium else "gpt-6.2-sol")
+    if not args.model.strip():
+        raise ValueError("empty model: set {} or pass --model with a slug".format(variable))
+    args.model_source = "flag" if explicit else "table"
+    hint = "set {} to a listed slug".format(variable)
+    if explicit:
+        hint += " and omit --model, or pass a listed --model"
     try:
         with (_codex_home() / "models_cache.json").open(encoding="utf-8-sig") as stream:
             cache = json.load(stream, parse_constant=_reject_json_constant)
-    except (OSError, ValueError, RecursionError):
-        return None
-    models = cache.get("models") if isinstance(cache, dict) else None
-    if isinstance(models, list) and any(isinstance(model, dict) and model.get("slug") == slug
-                                        for model in models):
-        return slug
-    return None
+    except OSError:
+        if not explicit:
+            args.model_source = "table-unverified"
+    except (ValueError, RecursionError):
+        raise ValueError("invalid models_cache.json: refresh the cache and " + hint) from None
+    else:
+        models = cache.get("models") if isinstance(cache, dict) else None
+        if not isinstance(models, list) or not any(isinstance(m, dict) and m.get("slug") == args.model for m in models):
+            raise ValueError("model {} is absent from models_cache.json: {}".format(args.model, hint))
+    if args.effort is None:
+        args.effort = "xhigh" if judge and args.stakes == "important" else "high"
 
 
 def _validate_artifact(artifact):
@@ -1058,8 +1072,31 @@ def _output_schema_path(value):
     return str(path)
 
 
+def _review_root(records, parent, artifact):
+    # A resume references a completed job, so its parent precedes it in the ledger.
+    for row in reversed(records):
+        if not isinstance(row, dict) or row.get("type") != "job" or row.get("id") != parent:
+            continue
+        if row.get("artifact") != artifact:
+            break
+        parent = row.get("resume_of")
+        if parent is None:
+            if artifact is None:
+                return None
+            if row.get("kind") == "review":
+                return row["id"]
+            break
+    raise ValueError("start a fresh tagged review instead")
+
+
 def _prepare_run(args):
     thread = None
+    args.review_root = None
+    args.effort_source = "flag" if args.effort is not None else "table"
+    if args.owner_ok is not None:
+        args.owner_ok = args.owner_ok.strip()
+        if not 1 <= len(args.owner_ok) <= 500:
+            raise ValueError("--owner-ok requires 1 to 500 characters after trimming")
     if not _finite_number(args.codex_stop) or not 0 < args.codex_stop <= 100:
         raise ValueError("--codex-stop must be a finite percent greater than 0 and at most 100")
     if args.cause is not None and re.fullmatch(r"[A-Za-z0-9-]{1,32}", args.cause) is None:
@@ -1069,13 +1106,16 @@ def _prepare_run(args):
     if args.resume is not None:
         if args.worktree:
             raise ValueError("--resume cannot be combined with --worktree")
+        if args.stakes is not None:
+            raise ValueError("--stakes cannot be overridden with --resume")
         if args.model is not None:
             raise ValueError("--model cannot be overridden with --resume")
         if args.cause is not None:
             raise ValueError("--cause cannot be overridden with --resume")
         if args.role_file is not None:
             raise ValueError("--role-file cannot be combined with --resume")
-        prior = _last_job(args.resume)
+        records = read_ledger()
+        prior = _last_job(records, args.resume)
         if prior is None:
             raise ValueError("unknown job: {}".format(args.resume))
         thread = prior.get("codex_thread")
@@ -1096,19 +1136,22 @@ def _prepare_run(args):
         args.dir = prior["dir"]
         args.write = _job_writes(prior)
         args.model = prior.get("model")
-        args.model_source = "resume"
+        args.model_source = "resume" if args.model else "legacy-unknown"
+        args.stakes = prior.get("stakes") or "routine"
+        if args.effort is None:
+            args.effort = prior.get("effort") or "high"
+            args.effort_source = "resume"
         args.cause = prior.get("cause")
         prior_artifact = prior.get("artifact")
         if prior_artifact is not None:
             if args.artifact is not None and args.artifact != prior_artifact:
                 raise ValueError("--artifact cannot be overridden with --resume")
             args.artifact = prior_artifact
-    elif args.model:
-        args.model_source = "flag"
+        if args.kind == "review":
+            args.review_root = _review_root(records, args.resume, args.artifact)
     else:
-        judgment = args.kind in ("review", "research") or (args.kind == "subagent" and args.tier == "B")
-        args.model = _judgment_model() if judgment else None
-        args.model_source = "judgment" if args.model else "codex-default"
+        args.stakes = args.stakes or "routine"
+        _fresh_model(args)
     args.dir = str(Path(args.dir).resolve())
     if not Path(args.dir).is_dir():
         raise ValueError("directory does not exist: {}".format(args.dir))
@@ -1179,6 +1222,7 @@ def _run_allocated_job(args, job_dir, now, brief, role, resume_thread, interrupt
         "tier": args.tier, "dir": args.dir, "write": args.write,
         "sandbox": "workspace-write" if args.write else "read-only",
         "worktree": args.worktree, "effort": args.effort, "model": args.model,
+        "stakes": args.stakes, "effort_source": args.effort_source, "owner_ok": args.owner_ok,
         "model_source": args.model_source, "cause": args.cause,
         "started": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), "wall_s": 0,
         "status": "running", "exit": None,
@@ -1330,6 +1374,52 @@ def _launch_stopped(args, quota, now):
     return "not started: {}. Do this work yourself.".format(reason)
 
 
+def _review_at_limit(records, artifact, root, now):
+    # End rows replace reservations in launch order, so parents precede their descendants.
+    jobs = {}
+    for row in records:
+        if (isinstance(row, dict) and row.get("artifact") == artifact
+                and row.get("type") in ("review-start", "job") and isinstance(row.get("id"), str)):
+            jobs[row["id"]] = row
+
+    def counts(row):
+        if row.get("kind") != "review":
+            return False
+        if row["type"] == "job":
+            return row.get("status") == "done"
+        start, timeout = row.get("start_time"), row.get("timeout")
+        return _finite_number(start) and _finite_number(timeout) and now <= start + timeout * 60 + 600
+
+    if root is None:
+        return any(row.get("resume_of") is None and counts(row) for row in jobs.values())
+
+    # Every follow-up links its children to the root, even when the turn itself is free.
+    chain = {root}
+    checks = 0
+    for job, row in jobs.items():
+        parent = row.get("resume_of")
+        if isinstance(parent, str) and parent in chain:
+            chain.add(job)
+            checks += counts(row)
+    return checks >= 2
+
+
+def _allocate_run(args, now):
+    if args.kind != "review" or args.artifact is None:
+        return _create_job_dir(now)
+    with _private_open(home() / "ledger.jsonl", "a", encoding="utf-8") as ledger:
+        fcntl.flock(ledger, fcntl.LOCK_EX)
+        start = time.time()
+        if not args.owner_ok and _review_at_limit(read_ledger(), args.artifact, args.review_root, start):
+            raise ValueError("artifact {} has used its allowance of one acceptance review and two checks; "
+                             "another needs the owner's words via --owner-ok".format(args.artifact))
+        job_dir = _create_job_dir(now)
+        _write_ledger(ledger, {"type": "review-start", "id": job_dir.name, "kind": "review",
+                               "artifact": args.artifact, "resume_of": args.resume, "start_time": start,
+                               "timeout": args.timeout, "owner_ok": args.owner_ok})
+        return job_dir
+
+
 def _run(args) -> int:
     def not_started(code, reason):
         if args.json:
@@ -1365,8 +1455,10 @@ def _run(args) -> int:
         if refusal is not None:
             return not_started(75, refusal)
         with _job_interrupts() as interrupted:
-            job_dir = _create_job_dir(now)
+            job_dir = _allocate_run(args, now)
             return _run_allocated_job(args, job_dir, now, brief, role, resume_thread, interrupted, launch)
+    except ValueError as error:
+        return not_started(2, str(error))
     except OSError as error:
         if args.json and job_dir is not None and launch["started"]:
             return _print_run_json("failed", 1, job_dir, error=str(error))
@@ -1407,18 +1499,6 @@ def _decision_record(data):
             raise ValueError("decision field {} must be a boolean".format(field))
     if data["handed_off"] and not data["eligible"]:
         raise ValueError("a decision cannot hand off a call that is not eligible")
-    week = data.setdefault("account_week", None)
-    if week is not None:
-        if (not isinstance(week, dict) or not _finite_number(week.get("percent"))
-                or week.get("state") not in ("ok", "ahead", "full", "unknown")
-                or (week.get("line") is not None and not _finite_number(week["line"]))):
-            raise ValueError("invalid decision account_week")
-        week.setdefault("line", None)
-    surplus = data.setdefault("codex_surplus", None)
-    if surplus is not None:
-        if not _finite_number(surplus):
-            raise ValueError("decision codex_surplus must be a number or null")
-        data["codex_surplus"] = round(surplus, 1)
     record = {"type": "decision"}
     record.update((key, value) for key, value in data.items() if key not in ("type", "v", "ts"))
     return record
@@ -1490,18 +1570,104 @@ def _background_record(data):
 TYPED_RECORD_BYTE_LIMITS = {kind: 16384 + len('"type":"{}",'.format(kind)) for kind in ("decision", "nudge")}
 
 
+# Large background rows may put the type after a long string. Walk the JSON
+# delimiters without materializing strings or nested values from an oversized row.
+_JSON_DELIMITER = re.compile(rb'[][{}",:]')
+_STRING_DELIMITER = re.compile(rb'["\\]')
+
+
+def _large_row_type(data):
+    depth = pos = 0
+    key = True
+    type_value = False
+    kind = None
+    while True:
+        token = _JSON_DELIMITER.search(data, pos)
+        if token is None:
+            return kind
+        char, pos = token.group(), token.end()
+        if char == b'"':
+            start = pos
+            while True:
+                end = _STRING_DELIMITER.search(data, pos)
+                if end is None:
+                    return None
+                pos = end.end()
+                if end.group() == b'"':
+                    break
+                pos += 1
+            if depth == 1 and (key or type_value):
+                # Even entirely Unicode-escaped, these names fit in 48 bytes.
+                value = None
+                if pos - start <= 49:
+                    try:
+                        value = json.decoder.scanstring(data[start - 1:pos].decode(), 1)[0]
+                    except (UnicodeError, ValueError):
+                        return None
+                if key:
+                    type_value = value == "type"
+                    if type_value:
+                        kind = None
+                else:
+                    kind = value
+        elif char in (b'{', b'['):
+            depth += 1
+        elif char in (b'}', b']'):
+            depth -= 1
+        elif depth == 1:
+            key = char == b','
+            if key:
+                type_value = False
+
+
+def _record_lines(stream):
+    limit = min(TYPED_RECORD_BYTE_LIMITS.values())
+    chunk_size = max(TYPED_RECORD_BYTE_LIMITS.values()) + 3
+    while True:
+        first = stream.readline(chunk_size)
+        if not first:
+            return
+        size = len(first.removesuffix(b'\r\n').removesuffix(b'\n'))
+        if size <= limit:
+            yield first
+            continue
+        if first.endswith(b'\n') or len(first) < chunk_size:
+            kind = _large_row_type(first)
+            yield first if size <= TYPED_RECORD_BYTE_LIMITS.get(kind, size) else None
+            continue
+        # The hook places type first. Drain oversized typed lines in fixed-size
+        # chunks. For other member orders, spool until we can inspect the type.
+        typed = re.match(rb'^(?:\xef\xbb\xbf)?\s*\{\s*"type"\s*:\s*"(?:decision|nudge)"\s*[,}]', first)
+        with contextlib.ExitStack() as stack:
+            spool = None if typed else stack.enter_context(tempfile.TemporaryFile())
+            chunk = first
+            while chunk:
+                if spool is not None:
+                    spool.write(chunk)
+                if chunk.endswith(b'\n'):
+                    break
+                chunk = stream.readline(chunk_size)
+            if spool is not None:
+                spool.flush()
+                with mmap.mmap(spool.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                    if _large_row_type(data) in ("spawn", "breaker"):
+                        yield data[:]
+                        continue
+            yield None
+
+
 def _record(args) -> int:
     rows = []
     skipped = 0
-    for number, line in enumerate(sys.stdin.buffer):
+    for number, line in enumerate(_record_lines(sys.stdin.buffer)):
+        if line is None:
+            skipped += 1
+            continue
         encoding = "utf-8-sig" if number == 0 else "utf-8"
         try:
             data = json.loads(line.decode(encoding), parse_constant=_reject_json_constant)
             kind = data.get("type") if isinstance(data, dict) else None
             if kind in ("decision", "nudge"):
-                if len(line.removesuffix(b"\r\n").removesuffix(b"\n")) > TYPED_RECORD_BYTE_LIMITS[kind]:
-                    skipped += 1
-                    continue
                 json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
                 row = _decision_record(data) if kind == "decision" else _nudge_record(data)
             else:
@@ -1546,7 +1712,7 @@ USE_VERDICTS = ("yes", "partly", "no")
 
 
 def _used(args) -> int:
-    job = _last_job(args.job)
+    job = _last_job(read_ledger(), args.job)
     if job is None:
         raise ValueError("unknown job: {}".format(args.job))
     status = job.get("status")
@@ -1906,7 +2072,9 @@ def main(argv) -> int:
     run.add_argument("--dir", default=os.getcwd())
     run.add_argument("--write", action="store_true")
     run.add_argument("--worktree", action="store_true")
-    run.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), default="high")
+    run.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"))
+    run.add_argument("--stakes", choices=("routine", "important"))
+    run.add_argument("--owner-ok")
     run.add_argument("--model", default=None)
     run.add_argument("--codex-stop", type=float, default=85, metavar="PERCENT")
     run.add_argument("--cause")

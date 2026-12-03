@@ -6,9 +6,8 @@ Setup and everyday use are in the [README](../README.md). This page covers the c
 
 | Command | Effect |
 | --- | --- |
-| `/crossfeed` or `/crossfeed status` | Claude's all-models pace and state, Codex surplus and headroom, pressure, current main-loop hand-off reasons, the 5-hour short-window state, tier decisions and the last subagent decision |
+| `/crossfeed` or `/crossfeed status` | Claude and Codex usage, Codex headroom, pressure, the five-hour short-window state, tier decisions and the last subagent decision |
 | `/crossfeed report` | Summarizes the past seven days of five-hour lockouts, routing decisions, jobs, checks, read-result ratings, notices, agent starts and breaker outcomes. |
-| `/crossfeed always` | this session, hand off eligible tier A and B calls with positive Codex headroom and a Claude 5-hour reading |
 | `/crossfeed auto` | back to the default (this session) |
 | `/crossfeed off` | stop steering, keep the record (this session) |
 
@@ -18,9 +17,7 @@ Set them with `/plugin configure agent-crossfeed@agent-crossfeed`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `mode` | `auto` | auto routes on both quotas; always hands off every eligible tier A and B call while Codex has headroom and Claude's 5-hour usage is known; off stops steering. |
-| `effort` | `high` | Codex reasoning effort for subagent hand-offs. |
-| `model` | empty | Codex model for subagent hand-offs. Leave empty to use the judgment model for eligible reviews, research and tier B subagent jobs when available, or the Codex default otherwise. |
+| `mode` | `auto` | auto routes eligible tier A and B calls whenever Codex has headroom. off stops steering. |
 | `eligibleTypes` | `general-purpose,claude` | Comma-separated subagent types whose briefs can be handed to Codex. |
 | `stretchCalls` | `12` | Counted hands-on main-loop tool calls in one prompt before the one hand-off reminder, sent while hand-offs are on. |
 | `codexStopPercent` | `85` | Stop handing off new work when a long Codex quota window reaches this percentage at its start. The stop rises in step with the time elapsed to 100 at the reset. Use a value greater than 0 and at most 100. |
@@ -33,9 +30,7 @@ When Codex's quota cannot be read the status line says `codex unavailable`,
 and a reading older than 15 minutes is marked `stale`. Nothing is handed
 off in either state. A model limit appears in the status line, as
 `fable wk 62% ahead` for example, when your main loop runs on that model or
-the limit is ahead or used up. `7d 79% ahead` marks an all-models week
-ahead or full. In `codex wk 40% +38`, 40% is usage and 38 is the active
-surplus in whole percentage points.
+the limit is ahead or used up. The status line also shows account-wide seven-day usage.
 
 ## The dispatcher
 
@@ -75,21 +70,40 @@ A read job can use temporary files and is told to leave project files
 alone. A resume keeps the original job's role. Every job, including a resume,
 lets Codex use `CLAUDE.md` as a fallback for project instructions.
 
-A fresh job uses an explicit nonempty `--model` first. Otherwise
-`--kind review`, `--kind research` and `--kind subagent --tier B` select
-`gpt-6.2-astra` when Codex lists it in its local model cache.
-`CROSSFEED_JUDGMENT_MODEL` selects a different listed model, and an empty
-value disables the choice. If the judgment model is absent or the cache
-cannot be read, crossfeed uses Codex's own default. Other kinds of work,
-including `task` (the default kind), also use that default unless you
-supply `--model`. `run --resume <job>` keeps the prior model selection.
+Fresh jobs default to `--stakes routine`. Use `--stakes important` when the owner
+says the work matters, the result will be published, or the work is hard to undo.
+
+| Role | Routine | Important |
+| --- | --- | --- |
+| Execute (task, tier A subagent, custom kinds) | gpt-6.2-sol, high | gpt-6.2-astra, high |
+| Judge (review, research, tier B subagent) | gpt-6.2-astra, high | gpt-6.2-astra, xhigh |
+
+`CROSSFEED_EXECUTION_MODEL` replaces the Sol slug in the table.
+`CROSSFEED_JUDGMENT_MODEL` replaces the Astra slug wherever it appears.
+Explicit `--model` and `--effort` override their respective table entries.
+Hand-off commands use the routine defaults. A fresh job always passes the selected
+slug with `-m`. The dispatcher checks `models[].slug` in `$CODEX_HOME/models_cache.json`
+(default `~/.codex/models_cache.json`). A readable cache must list the slug. If the cache cannot be read, the launch proceeds with that slug.
+
+Jobs record `stakes`, `model`, `effort`, `model_source` and `effort_source`.
+Table selections use `table` or, for an unverified model, `table-unverified`.
+An explicit override records `flag`. Resumes inherit stakes, model and effort
+and record inherited sources as `resume`. Only effort accepts a new override.
+A legacy thread without a recorded model resumes without `-m` and records
+`legacy-unknown`. Legacy jobs default to routine stakes.
 
 - `--artifact ID` labels jobs for the same draft or other artifact. Use
   1 to 64 ASCII letters, digits, dots, underscores or hyphens. `run`
   prints the round, one more than the number of earlier successful jobs
   with the same label and kind. A resume inherits the label if present.
-  You can repeat the selected job’s label or choose a label if that job has none.
+  You can repeat the inherited label with `--artifact`. A non-review resume can also add a label. A tagged review resume requires a chain that began with a fresh review bearing that label.
   Use `--kind review` again when the resumed job is a review.
+- A tagged artifact gets one fresh acceptance review and two resumed checks per fresh review thread.
+  Each check counts against the thread it resumes, even if the fresh review timed out. Another needs `--owner-ok "the owner’s words"`
+  (1–500 characters after trimming). Admission counts successful and in-flight
+  reviews under the ledger lock. A failed, timed-out or interrupted review releases
+  its slot. A start without an end expires ten minutes after its timeout. Both the
+  start and job rows record the owner’s words. Untagged reviews have no bound.
 - `--role-file PATH` puts a UTF-8 Markdown role between the preamble and
   the brief. It accepts an optional BOM and strips opening YAML
   frontmatter delimited by `---` lines, so you can use a file from
@@ -115,9 +129,7 @@ job details. Receipt exit codes are 0 for
 a match with no stale paths, 1 for no match, 2 for bad input such as a
 missing or empty path, and 3 for a match with stale paths.
 
-Jobs Claude starts itself use `run`'s defaults of `--effort high` and
-`--timeout 30` unless the command specifies other values. The timeout
-covers Codex execution after the quota check.
+The default timeout is 30 minutes. It covers Codex execution after the quota check.
 
 If Codex never started, `run --json` returns the reason. An interrupted JSON job records its thread
 ID if Codex reported it, even during the final workspace snapshot.
@@ -150,7 +162,7 @@ earlier one. The plugin sends `record` one JSON object per line with a
 payloads can hold up to 16,384 bytes plus the compact `type` field added by the hook.
 Spawn and breaker rows have no byte limit. The command validates each row, appends the
 valid rows under one lock and returns the counts written and skipped.
-A nudge records delivery of a `balance-on`, `balance-off` or `stretch` notice. A refused launch writes
+A nudge records delivery of a stretch reminder. A launch stopped by the Codex quota guard writes
 a `stop` line with its reason before a job directory is created.
 
 `report` groups fresh hand-offs by their recorded cause. Its “jobs by model” line includes resumes
@@ -204,7 +216,7 @@ To remove it: `claude plugin uninstall agent-crossfeed@agent-crossfeed`.
   `$CLAUDE_CONFIG_DIR/crossfeed`, else `~/.claude/crossfeed`: a ledger with
   a line for each subagent routing decision it could record outside `off`
   mode (the call's type and model, the first 100 characters of its
-  description and the brief's length, not the brief), finished job, check,
+  description and the brief's length, not the brief), tagged review start, finished job, check,
   rating, lockout, nudge, stopped launch, agent start and breaker outcome, the saved briefs, each job's brief,
   event log (`events.jsonl`), error log (`stderr.log`), state
   (`state.json`) and result (`result.md`), a cache of Claude usage readings

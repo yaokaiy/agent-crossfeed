@@ -1,8 +1,7 @@
 import type { Config, Mode } from './config'
 
 export type Tier = 'A' | 'B' | 'C'
-export type FloorCause = 'account-week' | 'codex-surplus'
-export type HandOffReason = FloorCause | 'limit' | 'pressure' | 'always'
+export type HandOffReason = 'limit' | 'pressure'
 
 export type AgentCall = {
   prompt: string
@@ -36,7 +35,6 @@ export function eligible(call: AgentCall, config: Config): { ok: boolean; reason
 
 export function fit(call: AgentCall): { tier: Tier; reason: string } {
   const head = (call.description ?? '') + ' ' + call.prompt.slice(0, 300)
-  if (call.prompt.trim().length < 100) return { tier: 'C', reason: 'brief under 100 characters' }
   if (/\b(design|architect\w*|ux|ui|front[- ]?end|css|styling|layout|look and feel|naming|brainstorm\w*)\b/i.test(head)) {
     return { tier: 'C', reason: 'design or front-end judgment' }
   }
@@ -70,27 +68,15 @@ export const FIVE_HOUR_WINDOW_MS = 300 * MINUTE
 // A Codex reading older than this, or dated this far ahead of the clock, gives no headroom and shows as stale.
 export const CODEX_MAX_AGE = 15 * MINUTE
 
-export type AccountWeek = { percent?: number; line?: number; resetsAt?: number; state: BucketState }
-
 function weeklyPace(resetsAt: number, now: number): number {
   return 100 * clamp(1 - (resetsAt - now) / (7 * 1440 * MINUTE), 0, 1)
-}
-
-export function accountWeekState(window: ClaudeReading['sevenDay'], readAt: number, now: number): AccountWeek {
-  if (!window) return { state: 'unknown' }
-  const { percentUsed: percent, resetsAt } = window
-  if (resetsAt === undefined) return { percent, state: 'unknown' }
-  const line = weeklyPace(resetsAt, now)
-  const state = now >= resetsAt || readAt - now > 5 * MINUTE ? 'unknown'
-    : percent >= 100 ? 'full' : percent >= line + 5 || percent >= 90 ? 'ahead' : 'ok'
-  return { percent, line, resetsAt, state }
 }
 
 export function weeklyWindow(codex: CodexReading | undefined): CodexWindow | undefined {
   return codex?.windows.filter(window => window.minutes > 360).sort((a, b) => b.minutes - a.minutes)[0]
 }
 
-// Quota stops, headroom, surpluses and their thresholds are rounded to a millionth of a percentage point before
+// Quota stops, headroom and their thresholds are rounded to a millionth of a percentage point before
 // they are compared or shown. crossfeed.py's _fine does the same operations, so both draw the same line.
 export function fine(x: number): number {
   return Math.floor(x * 1e6 + 0.5) / 1e6
@@ -111,21 +97,6 @@ export function codexStop(window: CodexWindow, config: Config, now: number): num
   const length = window.minutes * MINUTE
   if (!Number.isFinite(length)) return fine(config.codexStopPercent)
   return fine(config.codexStopPercent + (100 - config.codexStopPercent) * (length - msLeft(window, now)) / length)
-}
-
-// Points under an even pace that reaches 100% at the reset of the longest window over 6 hours.
-// onAt is the surplus that turns the balance rule on: 15 points, or codexStopPercent times the
-// fraction of the window left, halved, when that is less, so quota about to expire counts for more.
-// offAt, two thirds of onAt, is the surplus below which a delivered on notice is withdrawn.
-export function codexSurplus(codex: CodexReading | undefined, config: Config, now: number): { points: number; onAt: number; offAt: number } | undefined {
-  if (!codex || codex.limitReached || Math.abs(codex.readAt - now) > CODEX_MAX_AGE) return undefined
-  const week = weeklyWindow(codex)
-  if (week?.resetsAt === undefined || now >= week.resetsAt) return undefined
-  const length = week.minutes * MINUTE
-  if (!Number.isFinite(length)) return undefined
-  const left = msLeft(week, now)
-  const onAt = fine(Math.min(15, config.codexStopPercent * left / length / 2))
-  return { points: fine(100 * (length - left) / length - week.usedPercent), onAt, offAt: fine(onAt * 2 / 3) }
 }
 
 function usageRate(samples: PressureState['samples'], u: number, now: number): number | undefined {
@@ -258,21 +229,12 @@ export function headroomCause(codex: CodexReading | undefined, config: Config, n
   return `Codex ${label} use is ${Math.round(window.usedPercent)}%` + suffix
 }
 
-export function decide(input: { tier: Tier; P: number; g: number; mode: Mode; claudeKnown: boolean; headroomProblem?: string }): { handOff: boolean; reason: string } {
-  const { tier, P, g, mode, claudeKnown } = input
+export function decide(input: { tier: Tier; g: number; mode: Mode; headroomProblem?: string }): { handOff: boolean; reason: string } {
+  const { tier, g, mode } = input
   if (mode === 'off') return { handOff: false, reason: 'crossfeed is off' }
-  if (!claudeKnown) return { handOff: false, reason: 'no Claude reading yet' }
   if (g <= 0) return { handOff: false, reason: input.headroomProblem ?? 'no Codex headroom' }
   if (tier === 'C') return { handOff: false, reason: 'tier C stays on Claude' }
-  if (mode === 'always') return { handOff: true, reason: 'crossfeed is always on' }
-  if (tier === 'A') {
-    return g >= 0.5
-      ? { handOff: true, reason: 'tier A has enough Codex headroom' }
-      : { handOff: false, reason: 'Codex headroom is low' }
-  }
-  return P >= 0.3
-    ? { handOff: true, reason: 'pressure is high enough' }
-    : { handOff: false, reason: 'pressure is low' }
+  return { handOff: true, reason: 'Codex has headroom' }
 }
 
 
