@@ -4,6 +4,24 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Removed
+
+- The `approveStages` option.
+- The `wake` option.
+- The `premiumFallback` option.
+- The `decision` subcommand. For both `decision` and `nudge`, send `record` one typed JSON object per line and check the returned `written` and `skipped` counts. Invalid rows can produce exit 0.
+- The `nudge` subcommand. Use the same `record` format and check both counts.
+- The `downgrade` subcommand and its `--from`, `--to`, `--bucket`, `--percent`, and `--session` flags.
+- Workflow stages no longer go to Codex. Workflow agents follow background admission.
+- The dispatcher’s `--slots` and `--heartbeat` flags and streamed progress.
+- The wake-up prompt and toast. Breaker and pace messages arrive on the next eligible tool result or ordinary prompt.
+- Model rewrites at a model limit.
+- Model-bucket lockout recording and the `lockout --bucket` flag.
+- The model-limit routing floor. Family limits still appear in status and reminders.
+- Report counts for wake-ups, model downgrades, model-bucket lockouts, and Codex workflow-stage outcomes. Existing ledgers remain readable.
+
 ## 0.5.2 - 2026-11-29
 
 ### Changed

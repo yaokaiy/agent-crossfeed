@@ -559,21 +559,17 @@ class LaunchAccountingTests(CrossfeedCase):
 
     def test_end_row_reads_back_a_thread_id_the_follower_missed(self):
         # Stands for a signal that lands after thread.started was read and before it was
-        # saved: neither the live follower nor the final parse supplies the id.
+        # saved: the live follower did not supply the id.
         crossfeed = load_crossfeed()
-        original_follow, original_parse = crossfeed._follow_events, crossfeed.parse_events
+        original_follow = crossfeed._follow_events
 
-        def follow_without_thread(events, edited, progress, record, final=False):
-            original_follow(events, edited, progress, record, final)
+        def follow_without_thread(events, edited, errors, record, final=False):
+            original_follow(events, edited, errors, record, final)
             record["codex_thread"] = None
-
-        def parse_without_thread(lines):
-            return dict(original_parse(lines), thread=None)
 
         stdin = io.TextIOWrapper(io.BytesIO(b"Read the requested file."))
         with patch.dict(os.environ, self.env), patch.object(sys, "stdin", stdin), \
                 patch.object(crossfeed, "_follow_events", follow_without_thread), \
-                patch.object(crossfeed, "parse_events", parse_without_thread), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             code = crossfeed.main(["run", "--json", "--dir", str(self.root)])
         self.assertEqual(code, 0)

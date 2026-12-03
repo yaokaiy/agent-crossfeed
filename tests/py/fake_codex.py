@@ -39,9 +39,11 @@ def app_server():
         request = json.loads(line)
         method = request["method"]
         if method == "initialize":
+            manifest = Path(__file__).resolve().parents[2] / ".claude-plugin" / "plugin.json"
+            version = json.loads(manifest.read_text())["version"]
             assert request == {
                 "id": 1, "method": "initialize",
-                "params": {"clientInfo": {"name": "crossfeed", "version": "0.5.2"}},
+                "params": {"clientInfo": {"name": "crossfeed", "version": version}},
             }
             if mode == "garbage":
                 print("not json: 检查 naïve\r", flush=True)
@@ -87,23 +89,6 @@ def execute():
         assert isinstance(json.loads(schema.read_text(encoding="utf-8")), dict)
     result = Path(sys.argv[sys.argv.index("-o") + 1])
     brief = sys.stdin.buffer.read()
-    if mode == "slow":
-        time.sleep(1.2)
-    if mode == "progress":
-        items = [
-            {"type": "command_execution", "command": "printf ok\r\npwd", "exit_code": 3},
-            {"type": "web_search", "query": "查找\nexample"},
-            {"type": "file_change", "status": "completed", "changes": [{"path": "a.txt", "kind": "update"}, {"path": "检查.txt", "kind": "add"}]},
-            {"type": "mcp_tool_call", "server": "local", "tool": "lookup"},
-            {"type": "web_search", "query": "界" * 220},
-            {"type": "command_execution", "command": "bad item", "exit_code": None},
-            {"type": "file_change", "status": "completed", "changes": [None, {"path": "bad item"}]},
-            {"type": "mcp_tool_call", "server": "bad item"},
-            {"type": "reasoning", "text": "not progress"},
-        ]
-        reply({"type": "item.started", "item": items[0]})
-        for item in items:
-            reply({"type": "item.completed", "item": item})
     if mode == "failed-patch":
         reply({"type": "item.completed", "item": {"type": "file_change", "status": "failed",
                                                    "changes": [{"path": "never-created", "kind": "add"}]}})

@@ -1,5 +1,4 @@
 import { expect, test } from 'claude-code/testing'
-import { toConfig } from '../../hooks/config'
 import * as textBuilders from '../../hooks/text'
 import { denyText, dispatchCommand, pressureNotice, reserveNotice, shellQuote, staticSection, statusLine, stretchReminder } from '../../hooks/text'
 
@@ -60,7 +59,7 @@ test('staticSection reproduces the fixed copy exactly', async () => {
     'This session can hand self-contained work to the Codex CLI, which runs on a separate subscription. crossfeed watches both quotas and tells you when to use it.',
     '- When a subagent call is refused with a message that starts with "crossfeed:", run the command in that message. Do not retry the subagent.',
     '- When a crossfeed notice says hand-offs are on, decide at the start of each task, before your first command: if its core is execution with a result you can check (run the tests and fix until they pass, a change across several files, three or more dependent shell steps, a search or data analysis over many files), write a full brief and run it on Codex. Keep talking with the user, design, architecture and UX decisions, steps that need tools only you have, and edits under about 20 lines for yourself.',
-    '- An eligible workflow stage can carry a `crossfeed-stage` block with `v`, `id`, `executor`, `kind` and optional `schema`. The default `auto` follows the routing policy and may run on Claude, while `executor: codex` requires `schema` and fails if Codex cannot run the stage. Codex stages use your Codex permissions. A Codex `task` stage may edit the session checkout. Serialize stages that could edit the same files. For worktree isolation, use ordinary Claude admission. Leave stages that need Claude-only MCP tools, skills or agent types unmarked. Launch heavy workflows one at a time while hand-offs are on.',
+    '- Launch heavy workflows one at a time while hand-offs are on.',
     `- Start a job as a background Bash command: \`python3 -I '/x/crossfeed.py' run --kind task|review|research [--write]\` with the brief on stdin. \`task\` is execution; \`review\` and \`research\` are judgment, and crossfeed gives them its strongest Codex model. You are notified when it exits. Never poll, sleep, or read its output early.`,
     '- A brief states the goal, the decisions already made, paths, constraints, the check command and the format of the answer. Codex sees none of this conversation.',
     `- To fix or extend the same work, continue its thread with \`run --resume <job>\` and only the new instructions.`,
@@ -85,18 +84,6 @@ test('statusLine matches the full, waiting, off and reserve examples', async () 
 test('statusLine handles partial readings and preserves zero percentages', async () => {
   expect(statusLine({ mode: 'always', u: 0, P: 0, reserve: false })).toBe('crossfeed always · claude 5h 0% · codex unavailable · pressure 0')
   expect(statusLine({ mode: 'auto', w: 0, codexPercent: 0, P: 0.25, reserve: false })).toBe('crossfeed auto · 7d 0% · codex wk 0% · pressure 0.25')
-})
-
-test('stage status counts Unicode characters and stays hidden in off mode', async () => {
-  const input = { mode: 'auto' as const, P: 0, reserve: false }
-  for (const character of ['x', '界', '🧪']) {
-    for (const length of [60, 61]) {
-      const stages = { count: 1, id: 'review', progress: character.repeat(length) }
-      const expected = length === 60 ? stages.progress : character.repeat(59) + '…'
-      expect(statusLine({ ...input, stages })).toBe(statusLine(input) + ' · codex stages 1 · review: ' + expected)
-      expect(statusLine({ ...input, mode: 'off', stages })).toBe('crossfeed off')
-    }
-  }
 })
 
 test('pressure displays at most two decimals without trailing zeros', async () => {
@@ -208,38 +195,19 @@ test('model limits appear after seven-day usage and omit unknown readings', asyn
   expect(statusLine({ ...input, limits: [{ ...limit, state: 'full' }] }).includes('fable wk 62% full')).toBe(true)
 })
 
-test('limit refusals explain the cause and place it immediately after kind', async () => {
-  const input = { tier: 'B' as const, reason: 'no check command', u: 10, command, saved: true, limit }
-  expect(denyText(input).includes('Fable weekly 62% used, ahead of an even pace (33%).')).toBe(true)
-  expect(denyText({ ...input, limit: { ...limit, state: 'full' } }).includes('Fable weekly 62% used, limit used up.')).toBe(true)
-  expect(denyText({ ...input, limit: { ...limit, line: undefined } }).includes('Fable weekly 62% used.')).toBe(true)
-  expect(dispatchCommand({ ...dispatch, cause: 'limit' }).includes('--kind subagent --cause limit --dir')).toBe(true)
+test('dispatch commands quote custom causes', async () => {
   expect(dispatchCommand({ ...dispatch, cause: 'x;$(echo y)' }).includes("--cause 'x;$(echo y)' --dir")).toBe(true)
 })
 
-test('ahead and full notices preserve labels and include reset and model advice', async () => {
+test('ahead and full notices preserve labels and include reset times', async () => {
   for (const state of ['ahead', 'full'] as const) {
-    const note = textBuilders.limitNotice({ ...limit, state, fallback: 'opus' })
-    for (const part of ['Fable', '62%', '2026-11-23 22:00 UTC', '/model opus', '/advisor fable']) expect(note.includes(part)).toBe(true)
-    const unknown = textBuilders.limitNotice({ ...limit, state, resetsAt: undefined, line: undefined, fallback: 'opus' })
+    const note = textBuilders.limitNotice({ ...limit, state })
+    for (const part of ['Fable', '62%', '2026-11-23 22:00 UTC']) expect(note.includes(part)).toBe(true)
+    const unknown = textBuilders.limitNotice({ ...limit, state, resetsAt: undefined, line: undefined })
     expect(unknown.includes('undefined')).toBe(false)
     expect(unknown.includes('UTC')).toBe(false)
   }
-  expect(textBuilders.limitNotice({ ...limit, label: 'Fable · beta', fallback: 'opus' }).includes('Fable · beta')).toBe(true)
-  for (const [label, family, advisor] of [['Sonnet only', 'sonnet', '/advisor sonnet'], ['Gizmo', undefined, undefined], ['Haiku', 'haiku', undefined]] as const) {
-    for (const state of ['ahead', 'full'] as const) {
-      const note = textBuilders.limitNotice({ ...limit, label, family, state, fallback: 'opus' })
-      expect(note.includes('/advisor sonnet only')).toBe(false)
-      expect(note.includes('/advisor')).toBe(advisor !== undefined)
-      if (advisor) expect(note.includes(advisor + ' keeps Sonnet only')).toBe(true)
-    }
-  }
-  expect(textBuilders.limitNotice({ ...limit, fallback: 'opus' }).includes('uses less')).toBe(false)
-  expect(textBuilders.limitNotice({ ...limit, state: 'ahead', fallback: 'opus' }).includes(' Crossfeed can hand eligible unpinned Agent calls to Codex or use opus for supported Claude spawns that inherit Fable. The ahead-limit rewrite preserves explicit model requests for this family. Tell the user once')).toBe(true)
-  const disabled = textBuilders.limitNotice({ ...limit, fallback: '' })
-  expect(disabled.includes('run on .')).toBe(false)
-  expect(disabled.includes('/model ')).toBe(false)
-  expect(disabled.endsWith(' Subagents that stay on Claude keep their model.')).toBe(true)
+  expect(textBuilders.limitNotice({ ...limit, label: 'Fable · beta' }).includes('Fable · beta')).toBe(true)
 })
 
 test('limit stretch reminders work without a five-hour reading', async () => {
@@ -249,22 +217,11 @@ test('limit stretch reminders work without a five-hour reading', async () => {
   expect(stretchReminder({ reasons: ['limit'], calls: 12, limit, u: 0, script: '' }).includes('Claude 5h 0%')).toBe(true)
 })
 
-test('limitLines describes pace, state, age and routing', async () => {
-  expect(textBuilders.limitLines([{ ...limit, ageSeconds: 40, subagents: 'hand off or run on opus' }])).toEqual([
-    'Fable weekly: 62% used, even pace 33%, ahead, read 40 seconds ago; possible handling for general-purpose subagents inheriting fable: hand off or run on opus',
+test('limitLines describes pace, state and age', async () => {
+  expect(textBuilders.limitLines([{ ...limit, ageSeconds: 40 }])).toEqual([
+    'Fable weekly: 62% used, even pace 33%, ahead, read 40 seconds ago',
   ])
-  expect(textBuilders.limitLines([{ ...limit, line: undefined, ageSeconds: 0, subagents: 'unchanged' }])[0]?.includes('even pace unknown')).toBe(true)
-})
-
-test('limitLines names subagents by model family, not by bucket label', async () => {
-  const [line] = textBuilders.limitLines([{ label: 'Sonnet only', family: 'sonnet', percent: 85, line: 34, state: 'ahead', ageSeconds: 18, subagents: 'run on opus' }])
-  expect(line?.endsWith('possible handling for general-purpose subagents inheriting sonnet: run on opus')).toBe(true)
-})
-
-test('premiumFallback defaults only non-string inputs', async () => {
-  expect(toConfig({ premiumFallback: 3 }).premiumFallback).toBe('opus')
-  expect(toConfig({ premiumFallback: '' }).premiumFallback).toBe('')
-  expect(toConfig({}).premiumFallback).toBe('opus')
+  expect(textBuilders.limitLines([{ ...limit, line: undefined, ageSeconds: 0 }])[0]?.includes('even pace unknown')).toBe(true)
 })
 
 test('both refusal command forms carry the same custom stop before the input argument', async () => {

@@ -1,6 +1,6 @@
 # How agent-crossfeed works
 
-This page explains how crossfeed decides where subagent work runs and what it does about background work. Setup and everyday use are in the [README](../README.md); workflow stages have [their own page](workflow-stages.md); commands, the dispatcher and stored data are in the [reference](reference.md).
+This page explains how crossfeed decides where subagent work runs and what it does about background work. Setup and everyday use are in the [README](../README.md). Commands, the dispatcher and stored data are in the [reference](reference.md).
 
 ## Why
 
@@ -28,7 +28,7 @@ flowchart TD
     S(["Claude wants to<br/>start a subagent"]) --> F{{"Task fit<br/>(keyword rules)"}}
     F -- "C: design, UX, naming" --> CL["Stays on Claude"]
     F -- "A: implementation with<br/>a check command" --> H{{"Plenty of Codex<br/>headroom left?"}}
-    F -- "B: research, review,<br/>everything else" --> P{{"High pressure, a burst,<br/>a Claude week ahead,<br/>or a Codex surplus?"}}
+    F -- "B: research, review,<br/>everything else" --> P{{"High pressure, a burst,<br/>the all-models week ahead,<br/>or a Codex surplus?"}}
     H -- "yes" --> CX["Handed off to<br/>the Codex CLI"]
     H -- "no" --> CL
     P -- "yes, and Codex has room" --> CX
@@ -42,7 +42,7 @@ to fill. [How it routes](#how-it-routes) has the numbers.
 
 ## How it routes
 
-For each subagent call from the main loop crossfeed asks four questions.
+For each subagent call from the main loop crossfeed asks three questions.
 
 1. **Fit.** What kind of task is this? The answer comes from keyword rules
    on the call's description and brief.
@@ -81,26 +81,10 @@ For each subagent call from the main loop crossfeed asks four questions.
    in a seven-day window and the default setting of 85, the threshold is
    about 5.3 points.
 
-4. **Model limits.** Is a model's own weekly limit going too fast?
-   crossfeed reads these limits from Claude Code's `/usage` (no model call)
-   every 10 minutes or so while you work. A limit counts as ahead when its
-   use is 5 points past an even pace for the week, or at 80%. Then an
-   eligible call whose `model` is omitted, empty or `inherit` is checked
-   against the main loop's model, and an ahead or full limit raises its
-   pressure to at least 0.3, so tier B work goes to Codex when Codex has
-   headroom. A call that names a model stays on Claude.
-   A `general-purpose`, `claude`, or `workflow-subagent` agent that is not a fork, stays on Claude and inherits
-   its model is started on `premiumFallback` (Opus by default) when the
-   fallback family is cheaper and its own limit is neither ahead nor full.
-   Claude Code can keep the original model, for example for a resumed agent. Once the limit is used up, the
-   fallback applies to a subagent that named the model too. When your main loop runs on that
-   model and main-loop hand-offs are on, the ahead notice asks Claude to
-   keep planning, decisions and review here and hand execution to Codex.
-   The full notice reports that the limit is used up and names the
-   fallback if available or advises handing execution to Codex. Either
-   notice can suggest switching to the fallback with `/model` and consulting
-   Fable, Opus or Sonnet at key moments with `/advisor`. crossfeed never
-   switches your main model itself.
+Crossfeed also reads model-specific weekly limits from Claude Code's
+`/usage` about every ten minutes. When the main model is five points
+ahead of even pace, has used at least 80%, or is full, the coordinator
+gets a reminder to hand off execution if the main-loop gates are open.
 
 The forecast cannot see subagents that have just started, so two more
 rules apply. Once two calls that could have been handed off (tier A or B)
@@ -109,9 +93,8 @@ go to Codex too, while it has headroom. And a window that begins within two
 hours of a locked window's reset starts with pressure already raised; that
 start counts for the window's first 30 minutes.
 
-Unknown Codex headroom blocks hand-offs to Codex. Without Claude's 5-hour
-reading, a subagent call can still move if its model's weekly limit is
-ahead or used up. Weekly signals or `always` can still prompt main-loop
+Subagent hand-offs require both known Codex headroom and a Claude
+five-hour reading. Weekly signals or `always` can still prompt main-loop
 hand-offs with enough headroom. `/crossfeed status` names the reason.
 By default a call is considered when it names no
 agent type or one of the general-purpose types (the `eligibleTypes`
@@ -168,15 +151,11 @@ passes this check and follows the usual hand-off rules. At the first reading at 
 the shed line, the breaker selects the background workflows, agents and
 teammates this conversation has registered and tries to stop them with
 TaskStop. It reports explicit denials and retries those tasks on later
-readings at or above the line. A pace crossing while this conversation has
-a registered task, or a breaker stop or denial, can wake an idle main loop
-with one prompt per window. The count is kept in memory, so it starts over
-when the plugin reloads or the conversation is resumed. A pace warning can
-arrive before anything stops. Breaker messages name the stopped tasks or
-denied stops and how to resume each stopped workflow with a known run ID.
-Other messages are queued for Claude's next eligible main-loop tool result
-or ordinary prompt and, with `wake` on, also appear as a toast. With `wake`
-set to false crossfeed only queues them. Mode `off` turns all of this off.
+readings at or above the line. A pace warning can arrive before anything
+stops. Breaker messages name stopped tasks or denied stops and explain
+how to resume each stopped workflow with a known run ID. Both the warning
+and the breaker messages reach Claude on the next eligible main-loop tool
+result or ordinary prompt. Mode `off` disables this protection.
 
 ## What you get
 
@@ -187,16 +166,15 @@ set to false crossfeed only queues them. Mode `off` turns all of this off.
 - Notices about pressure, weekly balance and the 5-hour reserve, and at
   most one stretch reminder per ordinary user prompt when a counted call
   reaches or passes `stretchCalls` while hand-offs are on.
-- Subagents moved off a model whose weekly limit is ahead, each one logged
-  and recorded.
-- While the 5-hour window is short, crossfeed refuses new background Claude agents. Eligible workflow stages can still run on Codex. At the shed line, the breaker tries to stop this conversation’s registered background tasks.
+- Model-specific weekly usage, pace and state in status.
+- While the 5-hour window is short, crossfeed refuses new background Claude agents. At the shed line, the breaker tries to stop this conversation’s registered background tasks.
 - A local record of each routing decision outside `off` mode (a decision
   whose write fails is logged and left out), with its reason and the
   readings it rested on, and of every finished job: how long it took, the
   Codex token count it reported, and, when recorded, whether its check
   passed or its result was used. `/crossfeed report` sums up the last 7
   days, including the lockouts it saw.
-- A hook fault before admission lets the original call proceed. After a stage routes to Codex, a dispatch fault fails the stage unless `auto` can fall back while the window is open.
+- A hook fault before admission lets the original call proceed.
 - A small footprint: no daemon, no database, no MCP server. The dispatcher
   is one Python file that uses only the standard library, and it also works
   [without the plugin](reference.md#the-dispatcher).
@@ -265,9 +243,6 @@ yet.
   lines crossfeed reads change, it stops seeing model limits until it is
   updated. If only a reset time cannot be read, it uses the all-model
   weekly reset time, or acts only from 80% when there is none.
-- Most of a scarce model's use is usually the main loop, which crossfeed
-  does not move. Whether `/advisor` calls count toward the advised model's
-  weekly limit has not been measured.
 - A Claude lockout still interrupts the conversation. crossfeed hands off
   individual tasks before that point.
 

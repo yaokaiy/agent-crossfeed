@@ -1,143 +1,22 @@
 import type { BackgroundState, BackgroundTask as Task } from '../types'
-import { DEFAULTS } from './config'
 import type { Config, Mode } from './config'
-import { CODEX_MAX_AGE, FIVE_HOUR_WINDOW_MS, INITIAL_PRESSURE, accountWeekState, bucketState, codexSurplus, familyOf, fallbackFor, rewriteModel, subagentFamily, decide, eligible, fit, forecast, headroomCause, knownHeadroom, parseStage, shortProblem, pressure, shortWindow, spawnOrigin, updatePressure, weeklyWindow } from './policy'
-import type { AgentCall, BucketState, ClaudeReading, CodexReading, UsageReading, BucketView, Family, FiveHour, FloorCause, HandOffReason, PressureState, ShortWindow, Spawn, SpawnOrigin, StageContract, Tier } from './policy'
-import { balanceOffText, balanceOnText, limitLines, limitNotice, denyText, dispatchCommand, heredocDelimiter, paceWarning, pressureNotice, reserveNotice, shortWindowStatus, spawnDenial, stageMarker, statusLine, stretchReminder, wakeText } from './text'
+import { CODEX_MAX_AGE, FIVE_HOUR_WINDOW_MS, INITIAL_PRESSURE, accountWeekState, bucketState, codexSurplus, familyOf, subagentFamily, decide, eligible, fit, forecast, headroomCause, knownHeadroom, shortProblem, pressure, shortWindow, spawnOrigin, updatePressure, weeklyWindow } from './policy'
+import type { AgentCall, BucketState, ClaudeReading, CodexReading, UsageReading, BucketView, Family, FiveHour, FloorCause, HandOffReason, PressureState, ShortWindow, Spawn, SpawnOrigin, Tier } from './policy'
+import { breakerNotice, balanceOffText, balanceOnText, limitLines, limitNotice, denyText, dispatchCommand, heredocDelimiter, paceWarning, pressureNotice, reserveNotice, shortWindowStatus, spawnDenial, statusLine, stretchReminder } from './text'
 
-import type { LimitFact, WakeStop } from './text'
+import type { LimitFact } from './text'
 
-export type Route = { tier: 'A' | 'B'; reason: string; limit?: LimitFact; cause?: FloorCause }
+export type Route = { tier: 'A' | 'B'; reason: string; cause?: FloorCause }
 export type Nudge = { session: string | null; kind: 'balance-on' | 'balance-off' | 'stretch'; reasons: HandOffReason[]; calls: number | null }
 export type Notice = { text: string; nudge?: Nudge }
-type SpawnModel = Pick<Spawn, 'subagentType' | 'model' | 'fork' | 'parentModel'>
-type StageOutcome = 'stage-codex' | 'stage-fallback' | 'stage-failed'
 type SpawnRow = { type: 'spawn'; session: string | null; origin: SpawnOrigin; run_id: string | null;
-  agent_index: number | null; model: string | null; outcome: 'started' | 'refused' | 'unconfirmed' | StageOutcome; codex_edited?: number }
-type SpawnFacts = Omit<SpawnRow, 'outcome' | 'codex_edited'>
-type StageSpawn = Spawn & { prompt: string }
-export type StageRoute = {
-  nonce: string
-  id: string
-  executor: StageContract['executor']
-  kind: StageContract['kind']
-  schema?: StageContract['schema']
-  argv: readonly string[]
-  row: SpawnFacts
-  answer?: string
-  toolSent?: boolean
-  failure?: string
-  recorded?: boolean
-  notStarted?: boolean
-  output?: { turnId: string; step: number; block: number }
-  readEdits?: string[]
-}
-const STAGE_WORKTREE_REFUSAL = 'stage uses worktree isolation; Codex would run in the session checkout'
+  agent_index: number | null; model: string | null; outcome: 'started' | 'refused' | 'unconfirmed' }
+type SpawnFacts = Omit<SpawnRow, 'outcome'>
 type BreakerRow = { type: 'breaker'; session: string | null; task_id: string; run_id: string | null;
   outcome: 'stopped' | 'denied' | 'error'; reason: string | null }
-type WakeRow = { type: 'wake'; session: string | null; trigger: 'pace' | 'breaker'; outcome: 'prompt' | 'notice' }
-export type BackgroundRow = SpawnRow | BreakerRow | WakeRow
+export type BackgroundRow = SpawnRow | BreakerRow
 export type StopResult = { outcome: BreakerRow['outcome'] | 'ended'; reason?: string }
-type Stop = { task: Task; session: string | null; conversation: number; window: number; reading: ShortWindow; wakeReady: boolean }
-type Wake = { trigger: WakeRow['trigger']; reading: ShortWindow; stops: WakeStop[]; ready: boolean }
-
-function createStages() {
-  const issued = new Map<string, StageRoute>()
-  // A retry can arrive after the original turn has ended or fallen back.
-  const launched = new Map<string, { agentId: string; id: string }>()
-  const agents = new Map<string, StageRoute | { retry: true; id: string }>()
-  const unbound = new Map<string, StageRoute>()
-  const running = new Map<StageRoute, string | undefined>()
-  const isolated = new Set<string>()
-
-  function finish(route: StageRoute, outcome: SpawnRow['outcome']): SpawnRow | undefined {
-    if (route.recorded) return undefined
-    route.recorded = true
-    return { ...route.row, outcome, ...(route.readEdits?.length ? { codex_edited: route.readEdits.length } : {}) }
-  }
-
-  return {
-    reset() { issued.clear(); launched.clear(); agents.clear(); unbound.clear(); running.clear(); isolated.clear() },
-    isolate: (agentId: string) => { isolated.add(agentId) },
-    isIsolated: (agentId: string) => isolated.has(agentId),
-    issue(route: StageRoute, prompt: string): string {
-      issued.set(route.nonce, route)
-      return prompt + '\n\n' + stageMarker(route.nonce)
-    },
-    revoke(nonce: string) { return issued.delete(nonce) },
-    confirm(agentId: string, route: StageRoute) {
-      if (issued.has(route.nonce)) unbound.set(agentId, route)
-    },
-    bind(agentId: string, text: string) {
-      if (agents.has(agentId)) return
-      // The workflow harness indents the prompt, and the hook's marker comes after its brief.
-      const markers = [...text.matchAll(/^[^\S\r\n]*crossfeed-route: ([a-f0-9-]+)[^\S\r\n]*\r?$/gm)]
-      for (const [, nonce] of markers.reverse()) {
-        if (nonce === undefined) continue
-        const route = issued.get(nonce)
-        if (route) {
-          issued.delete(nonce)
-          unbound.delete(agentId)
-          agents.set(agentId, route)
-          return
-        }
-        const job = launched.get(nonce)
-        if (job) {
-          if (job.agentId !== agentId) agents.set(agentId, { retry: true, id: job.id })
-          return
-        }
-      }
-    },
-    get: (agentId: string | undefined) => agentId === undefined ? undefined : agents.get(agentId),
-    start(agentId: string, route: StageRoute): boolean {
-      if (launched.has(route.nonce)) return false
-      launched.set(route.nonce, { agentId, id: route.id })
-      running.set(route, undefined)
-      return true
-    },
-    progress(route: StageRoute, text: string): boolean {
-      if (!running.delete(route)) return false
-      running.set(route, text)
-      return true
-    },
-    endRun: (route: StageRoute) => running.delete(route),
-    status() {
-      let latest: StageRoute | undefined
-      let latestProgress: { id: string; progress: string } | undefined
-      // Updates move a stage to the end. A new start has no action to supersede actual progress.
-      for (const [route, progress] of running) {
-        latest = route
-        if (progress !== undefined) latestProgress = { id: route.id, progress }
-      }
-      return latest && { count: running.size, ...(latestProgress ?? { id: latest.id, progress: 'started' }) }
-    },
-    finish,
-    stay(agentId: string, route: StageRoute) {
-      agents.delete(agentId)
-      return finish(route, 'started')
-    },
-    fail(agentId: string, route: StageRoute, reason: string, fallback: boolean) {
-      route.failure = reason
-      if (fallback) agents.delete(agentId)
-      return finish(route, fallback ? 'stage-fallback' : 'stage-failed')
-    },
-    complete(agentId: string, answered: boolean) {
-      isolated.delete(agentId)
-      const route = agents.get(agentId)
-      if (!route) {
-        const missed = unbound.get(agentId)
-        if (!missed) return undefined
-        unbound.delete(agentId)
-        issued.delete(missed.nonce)
-        return finish(missed, 'started')
-      }
-      agents.delete(agentId)
-      if ('retry' in route) return undefined
-      const success = answered && route.failure === undefined && (route.toolSent || route.answer !== undefined)
-      return finish(route, success ? 'stage-codex' : 'stage-failed')
-    },
-  }
-}
+type Stop = { task: Task; session: string | null; conversation: number; window: number; reading: ShortWindow }
 
 function createBackgroundProtection(config: Config, initialSession?: string, saved?: BackgroundState) {
   let session = initialSession
@@ -147,15 +26,12 @@ function createBackgroundProtection(config: Config, initialSession?: string, sav
   let resetAt = current.shed?.resetAt
   let window = 0
   let conversation = 0
+  let paceAdvice: 'general' | 'tasks' | undefined
+  let deliveredPaceAdvice: typeof paceAdvice
   let paceShort = false
-  let paceWakeQueued = false
-  let paceWarned = false
-  let wakeHandled = false
-  let mainTurn: string | undefined
   const stopping = new Map<Task, Stop>()
   const denied = new Set<Task>()
   let notices: Notice[] = []
-  let wakes: Wake[] = []
 
   function windowAt(state: PressureState, now: number) {
     return shortWindow(state, observed, now, config.shedPercent)
@@ -173,12 +49,11 @@ function createBackgroundProtection(config: Config, initialSession?: string, sav
     return now - crossedAt < FIVE_HOUR_WINDOW_MS && (shed.resetAt === undefined || now < shed.resetAt)
   }
 
-  function resetWakes(): void {
+  function resetNotices(): void {
     notices = []
-    wakes = []
-    paceWakeQueued = false
-    paceWarned = false
-    wakeHandled = false
+    paceAdvice = undefined
+    deliveredPaceAdvice = undefined
+    paceShort = false
   }
 
   function registerTask(task: Task): void {
@@ -191,7 +66,6 @@ function createBackgroundProtection(config: Config, initialSession?: string, sav
   }
 
   return {
-    windowAt,
     snapshot: () => current,
     registerTask,
     registerAgent(agentId: string) {
@@ -203,8 +77,7 @@ function createBackgroundProtection(config: Config, initialSession?: string, sav
       conversation += 1
       current = restored ?? { tasks: [], lineage: [],
         ...(current.shed ? { shed: { ...current.shed, eligible: [] } } : {}) }
-      resetWakes()
-      mainTurn = undefined
+      resetNotices()
       denied.clear()
       stopping.clear()
     },
@@ -212,8 +85,8 @@ function createBackgroundProtection(config: Config, initialSession?: string, sav
       mode = nextMode
       if (mode === 'off') {
         notices = []
-        if (wakes.some(wake => wake.trigger === 'pace')) paceWakeQueued = false
-        wakes = []
+        paceAdvice = deliveredPaceAdvice
+        paceShort = false
       }
     },
     measure(reading: FiveHour, state: PressureState, now: number) {
@@ -228,9 +101,8 @@ function createBackgroundProtection(config: Config, initialSession?: string, sav
       if (moved) {
         current = { tasks: current.tasks, lineage: current.lineage }
         window += 1
-        paceShort = false
         denied.clear()
-        resetWakes()
+        resetNotices()
       }
       resetAt = resetsAt ?? (moved ? undefined : resetAt)
       if (current.shed && !shedMatchesWindow(current.shed, now)) {
@@ -238,7 +110,7 @@ function createBackgroundProtection(config: Config, initialSession?: string, sav
       }
       observed = { ...reading, at: now }
       const latest = windowAt(state, now)
-      const paceCrossed = latest?.pace === true && !paceShort
+      const crossedPace = !paceShort && latest?.pace === true
       paceShort = mode !== 'off' && latest?.pace === true
       if (!latest) return
       if (latest.shed && !current.shed) {
@@ -249,13 +121,10 @@ function createBackgroundProtection(config: Config, initialSession?: string, sav
         current = { ...current, shed: { ...current.shed, resetAt } }
       }
       if (!paceShort) return
-      if (!paceWarned) {
-        paceWarned = true
-        notices.push({ text: paceWarning(latest) })
-      }
-      if (paceCrossed && !paceWakeQueued && current.tasks.length) {
-        paceWakeQueued = true
-        wakes.push({ trigger: 'pace', reading: latest, stops: [], ready: false })
+      const remindAboutTasks = crossedPace && current.tasks.length > 0 && paceAdvice !== 'tasks'
+      if (!paceAdvice || remindAboutTasks) {
+        notices.push({ text: paceWarning(latest, remindAboutTasks) })
+        paceAdvice = remindAboutTasks ? 'tasks' : 'general'
       }
     },
     describe(state: PressureState, now: number) {
@@ -285,7 +154,7 @@ function createBackgroundProtection(config: Config, initialSession?: string, sav
       if (mode === 'off' || !latest?.shed || !current.shed) return []
       const eligible = new Set(current.shed.eligible)
       return current.tasks.filter(task => eligible.has(task.id) && !stopping.has(task)).map(task => {
-        const stop = { task, session: session ?? null, conversation, window, reading: latest, wakeReady: false }
+        const stop = { task, session: session ?? null, conversation, window, reading: latest }
         stopping.set(task, stop)
         return stop
       })
@@ -303,40 +172,15 @@ function createBackgroundProtection(config: Config, initialSession?: string, sav
         if (stop.window === window && mode !== 'off' && (outcome === 'stopped' || outcome === 'denied')) {
           if (outcome === 'denied' && denied.has(task)) return undefined
           if (outcome === 'denied') denied.add(task)
-          const detail = { ...task, outcome, reason }
-          const last = wakes[wakes.length - 1]
-          if (last?.trigger === 'breaker' && last.ready === stop.wakeReady) last.stops.push(detail)
-          else wakes.push({ trigger: 'breaker', reading: stop.reading, stops: [detail], ready: stop.wakeReady })
+          notices.push({ text: breakerNotice(stop.reading, task, outcome, reason) })
         }
       }
       if (outcome === 'ended') return undefined
       return { type: 'breaker', session: stop.session, task_id: task.id, run_id: task.runId ?? null, outcome, reason: reason ?? null }
     },
-    startTurn(id: string) { mainTurn = id },
-    completeTurn(id: string) { if (mainTurn === id) mainTurn = undefined },
-    releaseWakes() {
-      // A measure or main-loop completion releases only events and stops it has seen.
-      for (const wake of wakes) wake.ready = true
-      for (const stop of stopping.values()) stop.wakeReady = true
-    },
-    hasWake: () => wakes[0]?.ready === true,
-    takeWake(hasSurface: boolean) {
-      if (mode === 'off' || !wakes[0]?.ready) return undefined
-      const event = wakes.shift()!
-      const text = wakeText(event.reading, event.stops)
-      const prompt = !wakeHandled && config.wake && mainTurn === undefined && hasSurface
-      wakeHandled = true
-      if (!prompt) notices.push({ text })
-      const row: WakeRow = { type: 'wake', session: session ?? null, trigger: event.trigger, outcome: prompt ? 'prompt' : 'notice' }
-      return { text, row, toast: !prompt && config.wake }
-    },
-    keepWakeNotice(text: string) {
-      if (mode === 'off') return false
-      notices.push({ text })
-      return config.wake
-    },
     takeNotices() {
       const queued = notices
+      deliveredPaceAdvice = paceAdvice
       notices = []
       return queued
     },
@@ -377,19 +221,10 @@ export type Core = {
   newConversation(session: string | undefined, background?: BackgroundState): void
   background: ReturnType<typeof createBackgroundProtection>
   admission(spawn: Spawn, now: number): ReturnType<Core['background']['admission']>
-  stages: ReturnType<typeof createStages>
-  stageContract(spawn: StageSpawn): ReturnType<typeof parseStage>
-  stagePlan(stage: StageContract, spawn: StageSpawn, now: number): { tier: 'A' | 'B' } | { error: string } | undefined
-  stageArgv(stage: StageContract, tier: 'A' | 'B', cwd: string, brief: string, schema?: string): string[]
-  approveStages: boolean
-  stageMayFallback(route: StageRoute, now: number): boolean
-  isolatedStageDenial(route: StageRoute, now: number): string | undefined
   beginStops(now: number): Stop[]
   setUsage(reading: UsageReading | undefined, problem: string | undefined, now: number): void
   usageAge(now: number): number
   setMainModel(model: string | undefined, now: number): void
-  spawnModel(e: SpawnModel, now: number): { model: string; from: string; bucket: string; percent: number } | undefined
-  bucketLockout(now: number): { bucket: string; resetAt: string } | undefined
   measure(reading: ClaudeReading, now: number): void
   setCodex(reading: CodexReading | undefined, problem?: string, now?: number): void
   setLockout(resetAtMs: number | undefined): void
@@ -399,12 +234,12 @@ export type Core = {
   lastStay(): number | undefined
   lastRecord(): DecisionRecord | undefined
   forgetStay(time: number): void
-  denial(route: Route, call: AgentCall, cwd: string, now: number, briefFile?: string, decided?: DecisionRecord): string
+  denial(route: Route, call: AgentCall, cwd: string, now: number, decided: DecisionRecord, briefFile?: string): string
   lastDecision(): string
-  toolCall(tool: string, isSubagent: boolean, now?: number): Notice | undefined
+  toolCall(tool: string, now?: number): Notice | undefined
   takeNotices(now?: number): Notice[]
   userPrompt(now?: number): Notice[]
-  stopFailure(error: string, now: number): { resetAt: string } | undefined
+  stopFailure(error: string): { resetAt: string } | undefined
   setMode(mode: Mode): void
   status(now: number): string
   describe(now: number): string
@@ -423,14 +258,12 @@ function recentStays(stays: number[], now: number): number[] {
 export function createCore(config: Config, script: string, session?: string, saved?: BackgroundState): Core {
   let mode = config.mode
   const background = createBackgroundProtection(config, session, saved)
-  const stages = createStages()
   let usage: UsageReading | undefined
   let usageProblem: string | undefined
   let usageAttempted = false
   let mainModel: string | undefined
   let latestNow: number | undefined
   const limitNotified = new Set<string>()
-  const lockedBuckets = new Set<string>()
   let limitNotices: { family: Family; state: 'ahead' | 'full' }[] = []
   let reading: ClaudeReading = {}
   let sevenDayReadAt = 0
@@ -460,7 +293,7 @@ export function createCore(config: Config, script: string, session?: string, sav
 
   function fact(view: BucketView | undefined): LimitFact | undefined {
     if (!view || (view.state !== 'ahead' && view.state !== 'full')) return undefined
-    return { label: view.bucket.label, family: view.bucket.family, percent: view.bucket.usedPercent, line: view.line, resetsAt: view.bucket.resetsAt ?? reading.sevenDay?.resetsAt, state: view.state }
+    return { label: view.bucket.label, percent: view.bucket.usedPercent, line: view.line, resetsAt: view.bucket.resetsAt ?? reading.sevenDay?.resetsAt, state: view.state }
   }
 
   function familyFact(model: string | undefined, now: number): LimitFact | undefined {
@@ -479,14 +312,6 @@ export function createCore(config: Config, script: string, session?: string, sav
     // A full notice supersedes an ahead notice that has not yet been delivered.
     limitNotices = limitNotices.filter(note => note.family !== family)
     limitNotices.push({ family, state: limit.state })
-  }
-
-  function spawnModel(e: SpawnModel, now: number) {
-    const change = rewriteModel({ ...e, mode, fallback: config.premiumFallback, views: familyViews(now) })
-    return change === undefined ? undefined : {
-      model: change.model, from: !e.model || e.model === 'inherit' ? e.parentModel : e.model,
-      bucket: change.view.bucket.label, percent: change.view.bucket.usedPercent,
-    }
   }
 
   function usageAge(now: number): number {
@@ -528,19 +353,14 @@ export function createCore(config: Config, script: string, session?: string, sav
     return { steeringEnabled, open, limit, balanceReasons, reasons }
   }
 
-  function routingPolicy(now: number, earlier: number, limit: LimitFact | undefined, quotas: ReturnType<typeof balance>) {
+  function routingPolicy(now: number, earlier: number, quotas: ReturnType<typeof balance>) {
     const P = pressure(state, reading)
     const basePressure = earlier >= 2 ? Math.max(P, 0.3) : P
-    const floor: FloorCause | undefined = limit ? 'limit' : quotas.accountAhead ? 'account-week'
+    const floor: FloorCause | undefined = quotas.accountAhead ? 'account-week'
       : quotas.activeSurplus !== undefined ? 'codex-surplus' : undefined
-    const input = { mode, g: quotas.g, P: floor ? Math.max(basePressure, 0.3) : basePressure, limitFloor: !!limit,
+    const input = { mode, g: quotas.g, P: floor ? Math.max(basePressure, 0.3) : basePressure,
       claudeKnown: reading.fiveHour !== undefined, headroomProblem: headroomCause(codex, config, now, codexProblem) }
     return { input, basePressure, floor }
-  }
-
-  function windowIsShort(now: number): boolean {
-    const window = background.windowAt(state, now)
-    return !!(window?.shed || window?.pace)
   }
 
   function status(now: number): string {
@@ -558,7 +378,6 @@ export function createCore(config: Config, script: string, session?: string, sav
       codexStale: codex !== undefined && codexAge(now) > CODEX_MAX_AGE,
       P: pressure(state, reading),
       reserve: (reading.fiveHour?.percentUsed ?? 0) >= 90,
-      stages: stages.status(),
     })
   }
 
@@ -579,7 +398,7 @@ export function createCore(config: Config, script: string, session?: string, sav
     queued.push(...background.takeNotices())
     for (const note of limitNotices) {
       if (open && familyOf(mainModel) === note.family && limit?.state === note.state) {
-        queued.push({ text: limitNotice({ ...limit, fallback: fallbackFor(note.family, config.premiumFallback, familyViews(now)) ?? '' }) })
+        queued.push({ text: limitNotice(limit) })
         limitNotified.add(note.family + ':' + note.state)
       }
     }
@@ -616,47 +435,10 @@ export function createCore(config: Config, script: string, session?: string, sav
   return {
     background,
     admission: (spawn, now) => background.admission(spawn, state, now),
-    stages,
-    approveStages: config.approveStages,
-    stageContract: spawn => mode === 'off' ? undefined : parseStage(spawn),
-    stagePlan(stage, spawn, now) {
-      if (mode === 'off') return undefined
-      if (spawn.isolation === 'worktree') return stage.executor === 'codex' ? { error: STAGE_WORKTREE_REFUSAL } : undefined
-      const quotas = balance(now)
-      if (quotas.g <= 0) {
-        return stage.executor === 'codex'
-          ? { error: headroomCause(codex, config, now, codexProblem) ?? 'no Codex headroom' }
-          : undefined
-      }
-      const tier = stage.kind === 'task' ? 'A' : 'B'
-      if (stage.executor === 'codex' || windowIsShort(now)) return { tier }
-      const limit = familyFact(subagentFamily(spawn.model, spawn.parentModel), now)
-      const { input } = routingPolicy(now, recentStays(stayedCalls, now).length, limit, quotas)
-      return decide({ tier, ...input }).handOff ? { tier } : undefined
-    },
-    stageArgv(stage, tier, cwd, brief, schema) {
-      const argv = ['python3', '-I', script, 'run', '--kind', stage.kind, '--tier', tier,
-        '--json', '--slots', '8', '--heartbeat', '60', '--dir', cwd, '--brief-file', brief]
-      if (stage.kind === 'task') argv.push('--write')
-      if (schema !== undefined) argv.push('--output-schema', schema)
-      if (config.codexStopPercent !== DEFAULTS.codexStopPercent) argv.push('--codex-stop', String(config.codexStopPercent))
-      if (config.model) argv.push('--model', config.model)
-      if (config.effort !== DEFAULTS.effort) argv.push('--effort', config.effort)
-      if (config.timeoutMinutes !== DEFAULTS.timeoutMinutes) argv.push('--timeout', String(config.timeoutMinutes))
-      return argv
-    },
-    stageMayFallback: (route, now) =>
-      route.executor === 'auto' && route.notStarted === true && !route.output && !route.failure && !windowIsShort(now),
-    isolatedStageDenial(route, now) {
-      if (route.executor === 'codex') return STAGE_WORKTREE_REFUSAL
-      const window = background.windowAt(state, now)
-      return mode !== 'off' && window && (window.shed || window.pace) ? spawnDenial(window, !!route.row.run_id) : undefined
-    },
     beginStops: now => background.beginStops(state, now),
     newConversation(nextSession, savedBackground) {
       session = nextSession
       background.newConversation(nextSession, savedBackground)
-      stages.reset()
       pendingPressure = undefined
       pendingReserve = undefined
       lastBalance = undefined
@@ -684,19 +466,6 @@ export function createCore(config: Config, script: string, session?: string, sav
     setMainModel(model, now) {
       mainModel = model
       notifyLimit(now)
-    },
-
-    spawnModel,
-
-    bucketLockout(now) {
-      if (mode === 'off') return undefined
-      const limit = familyFact(mainModel, now)
-      if (limit?.state !== 'full') return undefined
-      const resetAt = limit.resetsAt === undefined ? 'unknown' : new Date(limit.resetsAt).toISOString()
-      const key = JSON.stringify([limit.label, resetAt])
-      if (lockedBuckets.has(key)) return undefined
-      lockedBuckets.add(key)
-      return { bucket: limit.label, resetAt }
     },
 
     measure(nextReading, now) {
@@ -777,7 +546,7 @@ export function createCore(config: Config, script: string, session?: string, sav
       }
       const { tier, reason } = fit(call)
       const burst = earlier >= 2
-      const { input, basePressure, floor } = routingPolicy(now, earlier, limit, quotas)
+      const { input, basePressure, floor } = routingPolicy(now, earlier, quotas)
       const decision = decide({ tier, ...input })
       if (!decision.handOff || tier === 'C') {
         if (tier !== 'C') {
@@ -789,13 +558,13 @@ export function createCore(config: Config, script: string, session?: string, sav
         return undefined
       }
       const cause = tier === 'B' && mode === 'auto' && floor &&
-        !decide({ ...input, tier, P: basePressure, limitFloor: false }).handOff ? floor : undefined
+        !decide({ ...input, tier, P: basePressure }).handOff ? floor : undefined
       const routeReason = !cause && tier === 'B' && mode === 'auto' && burst && P < 0.3
         ? `${reason}; burst: ${earlier} earlier subagent calls stayed on Claude in 10 minutes`
         : reason
       lastDecision = `last subagent call: handed to Codex (${routeReason})`
       record({ eligible: true, tier, tierReason: reason, handedOff: true, reason: decision.reason, cause })
-      return { tier, reason: routeReason, ...(limit ? { limit } : {}), ...(cause ? { cause } : {}) }
+      return { tier, reason: routeReason, ...(cause ? { cause } : {}) }
     },
 
     // Read right after route(): the time under which that call was counted as staying on Claude.
@@ -810,31 +579,27 @@ export function createCore(config: Config, script: string, session?: string, sav
       if (index >= 0) stayedCalls.splice(index, 1)
     },
 
-    // decided, when given, is the call's decision record: the refusal then names the session and
-    // states the readings the call was decided on, even if newer ones arrived since.
-    denial(route, call, cwd, now, briefFile, decided) {
+    denial(route, call, cwd, now, decided, briefFile) {
       const { tier, reason } = route
-      const limit = decided ? decided.limit && { ...decided.limit, line: route.limit?.line } : route.limit
-      const cause = decided ? decided.cause ?? undefined : route.cause
+      const cause = decided.cause ?? undefined
       const delimiter = briefFile === undefined ? heredocDelimiter(call.prompt, now) : undefined
-      const dispatchSession = decided === undefined ? session : decided.session ?? undefined
+      const dispatchSession = decided.session ?? undefined
       const command = dispatchCommand({
         script, tier, cause, dir: cwd, write: tier === 'A', worktree: call.isolation === 'worktree', session: dispatchSession,
         effort: config.effort, model: config.model, codexStopPercent: config.codexStopPercent, timeoutMinutes: config.timeoutMinutes, briefFile, delimiter,
       })
-      const readings = decided === undefined
-        ? { u: reading.fiveHour?.percentUsed ?? 0, F: forecast(state, reading, now), codexPercent: weeklyWindow(codex)?.usedPercent,
-            account: accountWeekState(reading.sevenDay, sevenDayReadAt, now), surplus: codexSurplus(codex, config, now)?.points }
-        : { u: decided.five_hour ?? 0, F: decided.forecast ?? undefined, codexPercent: decided.codex_weekly ?? undefined,
-            account: decided.account_week ? { ...decided.account_week, line: decided.account_week.line ?? undefined } : undefined,
-            surplus: decided.codex_surplus ?? undefined }
-      return denyText({ tier, reason, limit: limit ?? undefined, cause, ...readings, command, saved: briefFile !== undefined, delimiter })
+      const readings = {
+        u: decided.five_hour ?? 0, F: decided.forecast ?? undefined, codexPercent: decided.codex_weekly ?? undefined,
+        account: decided.account_week ? { ...decided.account_week, line: decided.account_week.line ?? undefined } : undefined,
+        surplus: decided.codex_surplus ?? undefined,
+      }
+      return denyText({ tier, reason, cause, ...readings, command, saved: briefFile !== undefined, delimiter })
     },
 
     lastDecision: () => lastDecision,
 
-    toolCall(tool, isSubagent, now = latestNow ?? 0) {
-      if (isSubagent || !COUNTED_TOOLS.includes(tool)) return undefined
+    toolCall(tool, now = latestNow ?? 0) {
+      if (!COUNTED_TOOLS.includes(tool)) return undefined
       calls += 1
       if (stretchNotified || calls < config.stretchCalls) return undefined
       const { reasons, limit } = mainLoop(now)
@@ -877,8 +642,8 @@ export function createCore(config: Config, script: string, session?: string, sav
       const age = codexAge(now)
       const count = burstCount(now)
       const quotas = balance(now)
-      const { reasons, limit } = mainLoop(now, quotas)
-      const { input } = routingPolicy(now, count, limit, quotas)
+      const { reasons } = mainLoop(now, quotas)
+      const { input } = routingPolicy(now, count, quotas)
       const cause = input.headroomProblem
       const tiers = (['A', 'B'] as const).map(tier => {
         const decision = decide({ tier, ...input })
@@ -901,12 +666,9 @@ export function createCore(config: Config, script: string, session?: string, sav
         `Codex headroom: ${quotas.g}${cause ? ` (${cause})` : ''}`,
         `eligible calls stayed on Claude in 10 minutes: ${count}`,
         `Codex reading age: ${age === Infinity ? 'never read' : `${Math.round(age / 1000)} seconds`}`,
-        ...limitLines(views(now).map(view => {
-          const change = view.bucket.family === undefined ? undefined : spawnModel({ subagentType: 'general-purpose', fork: false, parentModel: view.bucket.family }, now)
-          const handOff = mode !== 'off' && view.bucket.family !== undefined && !!fact(view) && quotas.g > 0
-          const subagents = change ? `${handOff ? 'hand off or ' : ''}run on ${change.model}` : handOff ? 'hand off when eligible' : 'unchanged'
-          return { label: view.bucket.label, family: view.bucket.family, percent: view.bucket.usedPercent, line: view.line, state: view.state, ageSeconds: usageAge(now) / 1000, subagents }
-        })),
+        ...limitLines(views(now).map(({ bucket, line, state }) => ({
+          label: bucket.label, percent: bucket.usedPercent, line, state, ageSeconds: usageAge(now) / 1000,
+        }))),
         ...(usageAttempted ? [`usage reading age: ${usageAge(now) === Infinity ? 'never read' : `${Math.round(usageAge(now) / 1000)} seconds`}${usageProblem ? ` (${usageProblem})` : ''}`] : []),
       ].join('\n')
     },

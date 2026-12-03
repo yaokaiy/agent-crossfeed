@@ -21,10 +21,7 @@ faster. The aim is fewer and later lockouts.
 - **Decides each subagent call from the main loop as it starts**, from what the brief asks
   for, how fast Claude's limits are filling and how much Codex quota is
   left.
-- **Moves work off a scarce model.** While a model's weekly limit is ahead
-  of pace, eligible research and review calls without an explicit model pin
-  can go to Codex. Subagents that inherit the scarce model can also run on
-  a cheaper Claude model.
+- **Tracks each model's weekly limit.** When the main model runs ahead of pace or reaches its limit, Claude gets a reminder to hand off execution if Codex has room.
 - **Keeps you in one conversation.** A hand-off refuses the subagent call
   and gives Claude one command that runs the same brief on Codex; Claude is
   told to check what comes back.
@@ -111,10 +108,6 @@ After a write job, Claude is told to run the brief's check through
 that succeeded, such as a review, it is told to verify the job's claims and
 record through `crossfeed.py used` whether it used the result.
 
-## Workflow stages
-
-A workflow can send a stage to Codex and receive its answer through `agent()`. With routing enabled, `executor: codex` requires a schema and fails if the stage cannot run on Codex. See [Workflow stages](docs/workflow-stages.md) for the example, permission settings, and `auto` fallback rules.
-
 ## Commands and options
 
 Use `/crossfeed status` to check routing, `/crossfeed report` for the past seven days, and `/crossfeed off` to pause steering for this session. See the [commands](docs/reference.md#commands) and [configuration options](docs/reference.md#options) for details.
@@ -149,8 +142,6 @@ The full list is in [How it works](docs/how-it-works.md#limits).
 - [How it works](docs/how-it-works.md): why crossfeed exists, the routing
   rules, background-work protection, what has been measured, limits and the
   research behind it.
-- [Workflow stages](docs/workflow-stages.md): running a workflow stage on
-  Codex.
 - [Reference](docs/reference.md): commands, options, the status line, the
   dispatcher script, install notes and the data crossfeed stores.
 - [Design](docs/design.md): the exact rules, formulas and design decisions.

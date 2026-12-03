@@ -1,10 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { AgentSpawnInput, On, ProcessRunResult, ProcessSpawnRequest, RenderSurface, SessionRateLimit, TurnStepChunk } from 'claude-code'
-import type { Caught, EngineInterface, StreamNext } from 'claude-code'
-import { DEFAULTS } from '../../hooks/config'
-import { createCore } from '../../hooks/core'
-import { failOpenStep } from '../../hooks/register'
+import type { AgentSpawnInput, On, ProcessRunResult, SessionRateLimit } from 'claude-code'
 import type { BackgroundRow } from '../../hooks/core'
 import type { BackgroundState } from '../../types'
 
@@ -17,10 +13,6 @@ const AGENT_RESULT = { result: { status: 'async_launched' as const, agentId: 'te
 const QUOTA = { source: 'app-server', age_s: 0, limit_reached: false, error: null, app_server_error: null, windows: [{ minutes: 10080, used_percent: 18, resets_at: 1900000000 }] }
 const COMPOSE = { model: 'test', promptModel: 'test', surfaces: [], tools: [], outputStyle: null, traits: [] }
 const ORIGIN = { kind: 'composer' as const }
-const STAGE_PATH = '/tmp/检查 stage/result.md'
-const STAGE_FILE = 'full 检查\n'
-const STAGE_FOOTER = `Full result: ${STAGE_PATH}\nCodex edits: none`
-const STAGE_RESPONSE = { id: 'test-job', status: 'done', exit: 0, result_path: STAGE_PATH, result: 'capped 检查\n', codex_edited: [] }
 
 function processResult(stdout: string, exitCode = 0): ProcessRunResult {
   return { stdout, exitCode, stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
@@ -31,17 +23,12 @@ function setup(on: On) {
     sessionId: 'test-session', failSessionId: false, sessionIdReads: 0,
     model: 'opus', failModel: false, claudeUsage: processResult(JSON.stringify({ source: 'usage', age_s: 0, error: null, buckets: [] })),
     usageProcesses: [] as { argv: readonly string[]; timeout?: number }[],
-    spawns: [] as AgentSpawnInput[], spawnModel: undefined as string | undefined, denySpawn: false,
-    failUsage: false, failDowngrade: false, downgradeExit: 0,
+    spawns: [] as AgentSpawnInput[], denySpawn: false,
+    failUsage: false,
     now: BASE, quota: processResult(JSON.stringify(QUOTA)), rejectProcess: false, failClock: false,
     usage: [] as SessionRateLimit[], cwd: CWD, failCwd: false,
     lockout: processResult('{"reset_at":null}'), processFailure: '',
     stash: processResult('/tmp/检查 brief.md\n'), rejectStash: false,
-    stashes: [] as ProcessRunResult[], spawnGate: undefined as Promise<void> | undefined,
-    stageChecks: [] as string[], failStageCheck: false, stageVerdict: 'allow' as 'allow' | 'deny' | 'ask',
-    stageLaunches: [] as ProcessSpawnRequest[], stageGates: [] as Promise<void>[], stageExitGates: [] as Promise<void>[],
-    stageCode: 0, stageStdout: JSON.stringify(STAGE_RESPONSE), stageStderr: ['diagnostics\n'], stageFile: STAGE_FILE, stageReads: [] as string[],
-    stageSpawnFault: false, claudeSteps: [] as number[],
     processes: [] as { argv: readonly string[]; timeout?: number; stdin?: string }[],
     agents: [] as unknown[], statuses: [] as (string | undefined)[], logs: [] as string[], commands: [] as string[],
     bashCalls: 0, denyBash: false, denyAgent: false, failStatus: false,
@@ -61,11 +48,10 @@ function setup(on: On) {
     // Per-probe results for `claude-usage`, used in order before the default result.
     usageQueue: [] as { result: ProcessRunResult; gate?: Promise<void> }[],
     nextAgentId: 'spawned' as string | undefined, workflowTaskId: 'workflow-task', runId: 'wf_test',
-    background: new Map<string, BackgroundState>(), surfaces: [] as RenderSurface[],
+    background: new Map<string, BackgroundState>(),
     checks: [] as string[], stops: [] as string[], stopGate: undefined as Promise<void> | undefined,
     verdicts: new Map<string, 'deny' | 'ask'>(), stopErrors: new Map<string, string>(),
     stopDeniedReason: 'a TaskStop rule' as string | undefined,
-    wakePrompts: [] as string[], toasts: [] as string[], wakeGate: undefined as Promise<void> | undefined,
     records: [] as BackgroundRow[][], recordGate: undefined as Promise<void> | undefined,
     writers: 0, maxWriters: 0,
   }
@@ -105,8 +91,7 @@ function setup(on: On) {
   })
   on('agent.spawn', async (_$, e) => {
     world.spawns.push(e)
-    const result = world.denySpawn ? { deny: 'engine denied spawn' } : { model: world.spawnModel ?? e.model ?? 'claude-fable-5-2', agentId: world.nextAgentId }
-    if (world.spawnGate) await world.spawnGate
+    const result = world.denySpawn ? { deny: 'engine denied spawn' } : { model: e.model ?? 'claude-fable-5-2', agentId: world.nextAgentId }
     return result
   })
   on('session.id', () => {
@@ -120,8 +105,6 @@ function setup(on: On) {
     return { value: undefined }
   })
   on('ui.log', (_$, e) => { world.logs.push(e.text); return { value: undefined } })
-  on('ui.toast', (_$, e) => { world.toasts.push(e.text); return { value: undefined } })
-  on('session.surfaces', () => ({ value: world.surfaces }))
   on('state.get', (_$, e) => ({ value: { version: 0, value: world.background.get(e.id ?? '') } }))
   on('state.set', (_$, e) => {
     world.background.set(e.id ?? '', e.value as BackgroundState)
@@ -130,7 +113,8 @@ function setup(on: On) {
   on('command.register', (_$, e) => { world.commands.push(e.name); return { value: { command: e.name } } })
   on('command.run', () => ({ text: 'engine command' }))
   on('process.run', async (_$, e) => {
-    if (e.argv[3] === 'record') {
+    const kind = e.argv[3] === 'record' ? JSON.parse(e.init!.stdin!.split('\n')[0]!).type : undefined
+    if (kind === 'spawn' || kind === 'breaker') {
       world.records.push((e.init?.stdin ?? '').trim().split('\n').map(line => JSON.parse(line) as BackgroundRow))
       world.writers += 1
       world.maxWriters = Math.max(world.maxWriters, world.writers)
@@ -138,15 +122,15 @@ function setup(on: On) {
       world.writers -= 1
       return { value: processResult('') }
     }
-    world.sequence.push(e.argv[3] ?? '')
-    if (e.argv[3] === 'nudge') {
+    world.sequence.push(kind ?? e.argv[3] ?? '')
+    if (kind === 'nudge') {
       world.nudges.push({ argv: e.argv, timeout: e.init?.timeoutMs, stdin: e.init?.stdin })
       await world.nudgeGate
       if (world.nudgeFailure === 'throw') throw Object.create(null)
       if (world.nudgeFailure === 'deny') return { deny: 'ledger unavailable' }
-      return { value: processResult('', world.nudgeFailure === 'nonzero' ? 2 : 0) }
+      return { value: processResult('{"written":1,"skipped":0}', world.nudgeFailure === 'nonzero' ? 2 : 0) }
     }
-    if (e.argv[3] === 'decision') {
+    if (kind === 'decision') {
       world.decisions.push({ argv: e.argv, timeout: e.init?.timeoutMs, stdin: e.init?.stdin })
       await world.decisionGate
       world.decisionsDone += 1
@@ -154,7 +138,7 @@ function setup(on: On) {
       // An error value that cannot be turned into a string.
       if (world.decisionFailure === 'opaque') throw Object.create(null)
       if (world.decisionFailure === 'deny') return { deny: 'ledger denied' }
-      return { value: processResult('', world.decisionFailure === 'nonzero' ? 2 : 0) }
+      return { value: processResult('{"written":1,"skipped":0}', world.decisionFailure === 'nonzero' ? 2 : 0) }
     }
     // A held probe waits a few turns of the event loop for the other probe to start, so a test can see them overlap.
     if (world.holdProbes && (e.argv[3] === 'quota' || e.argv[3] === 'claude-usage')) {
@@ -176,13 +160,9 @@ function setup(on: On) {
       return { value: world.claudeUsage }
     }
     world.processes.push({ argv: e.argv, timeout: e.init?.timeoutMs, stdin: e.init?.stdin })
-    if (e.argv[3] === 'downgrade') {
-      if (world.failDowngrade) throw new Error('ledger unavailable')
-      return { value: processResult('', world.downgradeExit) }
-    }
     if (e.argv[3] === 'stash') {
       await world.stashGate
-      return world.rejectStash ? { deny: 'stash unavailable' } : { value: world.stashes.shift() ?? world.stash }
+      return world.rejectStash ? { deny: 'stash unavailable' } : { value: world.stash }
     }
     if (world.processFailure) throw new Error(world.processFailure)
     if (world.rejectProcess) return { deny: 'process unavailable' }
@@ -217,31 +197,6 @@ function setup(on: On) {
     const decision = world.verdicts.get(id) ?? 'allow'
     return { decision, reason: decision === 'deny' ? world.stopDeniedReason : undefined }
   })
-  on('tool.check', { tool: 'Bash' }, (_$, e, next) => {
-    if (e.tool_use_id !== undefined) return next(e)
-    world.stageChecks.push((e.input as { command: string }).command)
-    if (world.failStageCheck) throw new Error('permission check unavailable')
-    return { decision: world.stageVerdict, reason: world.stageVerdict === 'deny' ? 'a Bash deny rule' : undefined }
-  })
-  on('process.spawn', async function* (_$, e) {
-    const stageIndex = world.stageLaunches.length
-    const gate = world.stageGates[stageIndex]
-    const exitGate = world.stageExitGates[stageIndex]
-    world.stageLaunches.push({ argv: e.argv, env: e.env })
-    if (gate) await gate
-    if (world.stageSpawnFault) return { deny: 'dispatcher spawn failed' }
-    const middle = Math.floor(world.stageStdout.length / 2)
-    yield { stream: 'stdout', text: world.stageStdout.slice(0, middle) }
-    for (const text of world.stageStderr) yield { stream: 'stderr', text }
-    if (exitGate) await exitGate
-    yield { stream: 'stdout', text: world.stageStdout.slice(middle) }
-    return { value: { code: world.stageCode, signal: null } }
-  })
-  on('fs.read', (_$, e) => {
-    world.stageReads.push(e.path)
-    return { value: world.stageFile }
-  })
-  on('fs.stat', () => ({ value: { kind: 'file', size: new TextEncoder().encode(world.stageFile).length, isLink: false, mtimeMs: world.now } }))
   on('tool.call', { tool: 'TaskStop' }, async (_$, e) => {
     const id = e.task_id ?? ''
     world.stops.push(id)
@@ -251,21 +206,7 @@ function setup(on: On) {
     return error ? { result, isError: true, text: error } : { result }
   })
   on('prompt.compose', () => ({ sections: [{ id: 'engine', text: 'engine section', scope: 'shared' }] }))
-  on('prompt.submit', async (_$, e) => {
-    if (e.origin?.kind === 'plugin') {
-      world.wakePrompts.push(e.text)
-      await world.wakeGate
-    }
-    return { text: e.text, context: e.context }
-  })
-  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
-  on('turn.step', async function* (_$, e) {
-    world.claudeSteps.push(e.index)
-    yield { kind: 'text', index: 0, text: 'Claude answer' }
-    yield { kind: 'stop', stopReason: 'end_turn', usage: null }
-    return { turnId: e.turnId, index: e.index, answer: 'Claude answer', toolUses: [], stopReason: 'end_turn', usage: null }
-  })
-  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  on('prompt.submit', (_$, e) => ({ text: e.text, context: e.context }))
   on('classic.StopFailure', () => ({}))
   return world
 }
@@ -859,7 +800,8 @@ test('a subagent call is decided on the main model in use after its Codex probe'
   await start($)
   world.now += 6 * MINUTE
   world.duringQuota = () => { world.model = 'claude-fable-5-2' }
-  expect((await $.tool.call(RESEARCH)).deny?.startsWith('crossfeed:')).toBe(true)
+  await $.tool.call(RESEARCH)
+  expect(decisions(world)[0]?.main_model).toBe('claude-fable-5-2')
 })
 
 const SPAWN: AgentSpawnInput = { tool_use_id: 'spawn-test', prompt: 'Research the protocol.', description: 'Research', subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, parentModel: 'claude-fable-5-2', background: false, fork: false }
@@ -883,13 +825,12 @@ for (const reason of ['clear', 'resume', 'other'] as const) {
     world.sessionId = 'second-session'
     const second = await $.prompt.submit(prompt)
     expect(second.context ?? []).toEqual(reason === 'other' ? [] : first.context)
-    const refusal = await $.tool.call(RESEARCH)
+    const refusal = await $.tool.call(AGENT)
     expect(refusal.deny?.includes(`--session '${reason === 'other' ? 'test-session' : 'second-session'}'`)).toBe(true)
     expect((await $.prompt.submit(prompt)).context ?? []).toEqual([])
     expect(world.sessionIdReads).toBe(reason === 'other' ? 1 : 2)
     await $.agent.spawn(SPAWN)
-    const record = world.processes.find(p => p.argv[3] === 'downgrade')!
-    expect(record.argv.slice(-2)).toEqual(['--session', reason === 'other' ? 'test-session' : 'second-session'])
+    expect(world.records.flat().some(row => row.session === (reason === 'other' ? 'test-session' : 'second-session'))).toBe(true)
   })
 }
 
@@ -901,7 +842,7 @@ for (const event of ['tool', 'agent', 'measure'] as const) {
     await $.session.end({ reason: 'clear', sessionId: 'test-session', resume: { id: 'test-session' } })
     world.sessionId = 'second-session'
     if (event === 'measure') await measure($, world, 10)
-    if (event === 'agent') expect((await $.tool.call(RESEARCH)).deny?.includes("--session 'second-session'")).toBe(true)
+    if (event === 'agent') expect((await $.tool.call(AGENT)).deny?.includes("--session 'second-session'")).toBe(true)
     const result = await $.tool.call({ tool: 'Bash', command: 'true' })
     expect(result.context?.filter(note => note.includes('Fable weekly')).length).toBe(1)
     expect(world.sessionIdReads).toBe(2)
@@ -914,11 +855,11 @@ test('conversation refresh drops the old identity when session.id fails', async 
   await start($)
   await $.session.end({ reason: 'clear', sessionId: 'test-session', resume: { id: 'test-session' } })
   world.failSessionId = true
-  const refusal = await $.tool.call(RESEARCH)
+  const refusal = await $.tool.call(AGENT)
   expect(refusal.deny?.startsWith('crossfeed:')).toBe(true)
   expect(refusal.deny?.includes('--session')).toBe(false)
   await $.agent.spawn(SPAWN)
-  expect(world.processes.find(p => p.argv[3] === 'downgrade')?.argv.includes('--session')).toBe(false)
+  expect(world.records.flat()[0]?.session).toBe(null)
 })
 
 test('startup reads Claude usage once alongside Codex quota with the contracted argv', async ($, on) => {
@@ -932,90 +873,31 @@ test('startup reads Claude usage once alongside Codex quota with the contracted 
   expect(section.includes('When a crossfeed notice says hand-offs are on')).toBe(true)
 })
 
-test('an ahead Fable limit hands a tier B call to Codex', async ($, on) => {
-  scarce(on)
-  await start($)
-  const result = await $.tool.call(RESEARCH)
-  expect(result.deny?.startsWith('crossfeed:')).toBe(true)
-  expect(result.deny?.includes('Fable weekly 62% used')).toBe(true)
-  expect(result.deny?.includes('--kind subagent --cause limit')).toBe(true)
-})
-
-test('spawn rewrite records only the model the engine actually used', async ($, on) => {
+test('a model limit leaves the Agent decision and the spawned model alone', async ($, on) => {
   const world = scarce(on)
   await start($)
-  const result = await $.agent.spawn(SPAWN)
-  expect(result).toEqual({ model: 'opus', agentId: 'spawned' })
-  expect(world.spawns[0]?.model).toBe('opus')
-  expect(world.logs.some(log => log.includes('subagent ran on opus instead of claude-fable-5-2 (Fable weekly 62%, ahead)'))).toBe(true)
-  const script = world.processes[0]!.argv[2]!
-  expect(world.processes.filter(p => p.argv[3] === 'downgrade')).toEqual([{
-    argv: ['python3', '-I', script, 'downgrade', '--from', 'claude-fable-5-2', '--to', 'opus', '--bucket', 'Fable', '--percent', '62', '--session', 'test-session'], timeout: 5000, stdin: undefined,
-  }])
-  expect(world.usageProcesses.length).toBe(1)
+  expect((await $.tool.call(RESEARCH)).deny).toBe(undefined)
+  await $.agent.spawn({ ...SPAWN, model: 'fable' })
+  expect(world.spawns[0]?.model).toBe('fable')
 })
-
-for (const engineModel of ['claude-sonnet-5-5', 'claude-opus-5-5']) {
-  test(`spawn accounting compares families for engine model ${engineModel}`, async ($, on) => {
-    const world = scarce(on)
-    world.spawnModel = engineModel
-    await start($)
-    expect((await $.agent.spawn(SPAWN)).model).toBe(engineModel)
-    expect(world.processes.filter(p => p.argv[3] === 'downgrade').length).toBe(engineModel.includes('opus') ? 1 : 0)
-    if (engineModel.includes('sonnet')) expect(world.logs.some(log => log.includes('rewrite to opus not applied (ran on claude-sonnet-5-5)'))).toBe(true)
-  })
-}
-
-for (const overrides of [{ subagentType: 'Explore' }, { subagentType: 'web-fetch' }, { subagentType: 'plugin-agent' }, { fork: true }, { model: 'fable' }, { parentModel: 'opus' }]) {
-  test(`spawn keeps protected input ${JSON.stringify(overrides)}`, async ($, on) => {
-    const world = scarce(on)
-    await start($)
-    await $.agent.spawn({ ...SPAWN, ...overrides })
-    expect(world.spawns).toEqual([{ ...SPAWN, ...overrides }])
-    expect(world.processes.some(p => p.argv[3] === 'downgrade')).toBe(false)
-  })
-}
-
-test('spawn uses its parent model even when the main model differs, including workflows', async ($, on) => {
-  const world = scarce(on)
-  world.model = 'sonnet'
-  await start($)
-  await $.agent.spawn({ ...WORKFLOW_SPAWN, parentAgentId: 'parent-agent' })
-  expect(world.spawns[0]?.model).toBe('opus')
-})
-
 test('downstream spawn refusals are returned unchanged and logged as refused', async ($, on) => {
   const world = scarce(on)
   world.denySpawn = true
   await start($)
   expect(await $.agent.spawn(SPAWN)).toEqual({ deny: 'engine denied spawn' })
-  expect(world.processes.some(p => p.argv[3] === 'downgrade')).toBe(false)
   await waitForBackground(() => world.records.flat().some(row => row.type === 'spawn' && row.outcome === 'refused'))
 })
 
-test('a model-only spawn result records an unconfirmed start without a downgrade', async ($, on) => {
+test('a model-only spawn result records an unconfirmed start', async ($, on) => {
   const world = scarce(on)
   world.nextAgentId = undefined
   await start($)
   const result = await $.agent.spawn(SPAWN)
-  expect(result.model).toBe('opus')
+  expect(result.model).toBe('claude-fable-5-2')
   expect(result.agentId).toBe(undefined)
   await waitForBackground(() => world.records.flat().length === 1)
   expect(world.records.flat()[0]).toEqual(expect.objectContaining({ type: 'spawn', outcome: 'unconfirmed' }))
-  expect(world.processes.some(p => p.argv[3] === 'downgrade')).toBe(false)
 })
-
-for (const failure of ['throw', 'exit'] as const) {
-  test(`downgrade ledger ${failure} does not block or duplicate a spawn`, async ($, on) => {
-    const world = scarce(on)
-    world.failDowngrade = failure === 'throw'
-    world.downgradeExit = failure === 'exit' ? 1 : 0
-    await start($)
-    expect(await $.agent.spawn(SPAWN)).toEqual({ model: 'opus', agentId: 'spawned' })
-    expect(world.spawns.length).toBe(1)
-    expect(world.logs.some(log => log.includes('downgrade') && (log.includes('failed') || log.includes('exited')))).toBe(true)
-  })
-}
 
 test('usage probe throttle spans Agent and measure events, including a failed probe', async ($, on) => {
   const world = scarce(on)
@@ -1086,7 +968,7 @@ for (const failure of ['throw', 'truncated', 'exit'] as const) {
   })
 }
 
-test('rate-limit stop records a fresh full bucket once without a five-hour lockout', async ($, on) => {
+test('rate-limit stop refreshes a full bucket without a five-hour lockout', async ($, on) => {
   const world = scarce(on)
   await start($)
   world.claudeUsage = processResult(JSON.stringify({ ...MODEL_USAGE, buckets: [{ ...MODEL_USAGE.buckets[0], used_percent: 100, resets_at: Date.parse('2026-11-23T22:00:00Z') / 1000 }] }))
@@ -1096,20 +978,18 @@ test('rate-limit stop records a fresh full bucket once without a five-hour locko
   expect(world.usageProcesses.slice(1).map(p => p.argv)).toEqual([
     ['python3', '-I', script, 'claude-usage', '--fresh'], ['python3', '-I', script, 'claude-usage', '--fresh'],
   ])
-  expect(world.processes.filter(p => p.argv[3] === 'lockout' && p.argv[4] !== '--last').map(p => p.argv)).toEqual([
-    ['python3', '-I', script, 'lockout', '--reset-at', '2026-11-23T22:00:00.000Z', '--bucket', 'Fable', '--session', 'test-session'],
-  ])
+  expect(world.processes.filter(p => p.argv[3] === 'lockout' && p.argv[4] !== '--last')).toEqual([])
   await $.agent.spawn({ ...SPAWN, model: 'fable' })
-  expect(world.spawns[0]?.model).toBe('opus')
+  expect(world.spawns[0]?.model).toBe('fable')
 })
 
-test('session.model failure at startup still reads usage; spawns decide from their own parent model', async ($, on) => {
+test('session.model failure at startup still reads usage', async ($, on) => {
   const world = scarce(on)
   world.failModel = true
   await start($)
   expect(world.usageProcesses.length).toBe(1)
   await $.agent.spawn(SPAWN)
-  expect(world.spawns[0]?.model).toBe('opus')
+  expect(world.spawns[0]?.model).toBe(undefined)
   expect(world.spawns.length).toBe(1)
 })
 
@@ -1127,18 +1007,17 @@ test('seven-day reset is retained as a fallback and seconds are converted to mil
   world.claudeUsage = processResult(JSON.stringify({ ...MODEL_USAGE, buckets: [{ ...MODEL_USAGE.buckets[0], used_percent: 40, resets_at: null }] }))
   world.usage.push({ kind: 'seven_day', percentUsed: 10, resetsAt: new Date(BASE + 7 * 1440 * MINUTE).toISOString() })
   await start($)
-  expect((await $.agent.spawn(SPAWN)).model).toBe('opus')
+  expect((await command($, 'status')).text).toContain('Fable weekly: 40% used, even pace 0%, ahead')
 })
 
 test('usage readings accept BOM, CRLF, non-ASCII labels and slight clock skew', async ($, on) => {
   const world = scarce(on)
   world.claudeUsage = processResult('\ufeff' + JSON.stringify({ ...MODEL_USAGE, age_s: -300, buckets: [{ ...MODEL_USAGE.buckets[0], label: 'Fable · beta' }] }) + '\r\n')
   await start($)
-  expect((await $.agent.spawn(SPAWN)).model).toBe('opus')
   expect((await command($, 'status')).text?.includes('Fable · beta weekly')).toBe(true)
 })
 
-test('off mode stops usage probes, rewrites, notices and bucket lockouts', async ($, on) => {
+test('off mode stops usage probes and notices', async ($, on) => {
   const world = scarce(on)
   await start($)
   await command($, 'off')
@@ -1174,7 +1053,7 @@ test('a call that stays is recorded while the engine runs it, with no wait befor
   expect(result).toEqual(AGENT_RESULT)
   expect(world.decisionsDone).toBe(1)
   const script = world.processes[0]!.argv[2]!
-  expect(world.decisions.map(call => [call.argv, call.timeout])).toEqual([[['python3', '-I', script, 'decision'], 5000]])
+  expect(world.decisions.map(call => [call.argv, call.timeout])).toEqual([[['python3', '-I', script, 'record'], 5000]])
   expect(decisions(world)[0]).toEqual(expect.objectContaining({
     session: 'test-session', mode: 'auto', main_model: 'opus', description: 'Research vendors', eligible: true, tier: 'B',
     tier_reason: 'no check command', handed_off: false, reason: 'pressure is low', five_hour: 5, brief_file: null,
@@ -1526,13 +1405,13 @@ test('tool and prompt notices await their own nudge records and retain their ses
   expect(world.bashCalls).toBe(1)
   const script = world.processes[0]!.argv[2]!
   for (const call of world.nudges) {
-    expect(call.argv).toEqual(['python3', '-I', script, 'nudge'])
+    expect(call.argv).toEqual(['python3', '-I', script, 'record'])
     expect(call.timeout).toBe(5000)
   }
   expect(world.nudges.map(call => JSON.parse(call.stdin!))).toEqual([
-    { session: 'test-session', kind: 'balance-on', reasons: ['always'], calls: null },
-    { session: 'new-session', kind: 'balance-on', reasons: ['always'], calls: null },
-    { session: 'test-session', kind: 'stretch', reasons: ['always'], calls: 1 },
+    { type: 'nudge', session: 'test-session', kind: 'balance-on', reasons: ['always'], calls: null },
+    { type: 'nudge', session: 'new-session', kind: 'balance-on', reasons: ['always'], calls: null },
+    { type: 'nudge', session: 'test-session', kind: 'stretch', reasons: ['always'], calls: 1 },
   ])
 })
 
@@ -1572,8 +1451,8 @@ test('prompt submission records balance-off only after a known recovery and neve
   expect((await $.prompt.submit(prompt)).context?.[0]?.includes('hand-offs are off')).toBe(true)
   expect((await $.prompt.submit(prompt)).context ?? []).toEqual([])
   expect(world.nudges.map(call => JSON.parse(call.stdin!))).toEqual([
-    { session: 'test-session', kind: 'balance-on', reasons: ['account-week'], calls: null },
-    { session: 'test-session', kind: 'balance-off', reasons: [], calls: null },
+    { type: 'nudge', session: 'test-session', kind: 'balance-on', reasons: ['account-week'], calls: null },
+    { type: 'nudge', session: 'test-session', kind: 'balance-off', reasons: [], calls: null },
   ])
 })
 
@@ -1635,8 +1514,8 @@ test('a tool finishing after clear leaves the new conversation’s notices and c
   expect(world.nudges.length).toBe(0)
   await $.tool.call(bash)
   expect(world.nudges.map(call => JSON.parse(call.stdin!))).toEqual([
-    { session: 'new-session', kind: 'balance-on', reasons: ['always'], calls: null },
-    { session: 'new-session', kind: 'stretch', reasons: ['always'], calls: 1 },
+    { type: 'nudge', session: 'new-session', kind: 'balance-on', reasons: ['always'], calls: null },
+    { type: 'nudge', session: 'new-session', kind: 'stretch', reasons: ['always'], calls: 1 },
   ])
 })
 
@@ -1647,10 +1526,6 @@ async function waitForBackground(condition: () => boolean): Promise<void> {
 
 const WORKFLOW_SPAWN = { ...SPAWN, subagentType: 'workflow-subagent', workflow: { runId: 'wf_test', agentIndex: 2 } }
 const WORKFLOW = { tool: 'Workflow' as const, script: 'return [];', name: 'test' }
-
-function completeTurn($: Engine, turnId: string, agentId?: string) {
-  return $.turn.complete({ answer: '', reason: 'answer', durationMs: 1, isAborted: false, turnId, agentId })
-}
 
 test('shed admission checks every spawn origin and propagates background lineage', async ($, on) => {
   const world = setup(on)
@@ -1716,12 +1591,12 @@ test('breaker checks registered Workflow, Agent, teammate and command-fork tasks
   expect([...world.checks].sort()).toEqual(['fork', 'teammate', 'test-agent', 'workflow-task'])
   expect([...world.stops].sort()).toEqual(['fork', 'teammate', 'workflow-task'])
   world.workflowTaskId = 'late-workflow'
-  await $.tool.call(WORKFLOW)
+  const delivery = await $.tool.call(WORKFLOW)
   release()
   await waitForBackground(() => world.records.flat().filter(row => row.type === 'breaker').length === 3)
   expect(world.records.flat()).toContainEqual({ type: 'breaker', session: 'test-session', outcome: 'denied',
     task_id: 'test-agent', run_id: null, reason: 'a TaskStop rule' })
-  expect(world.toasts.some(note => note.includes('TaskStop denied for task test-agent'))).toBe(true)
+  expect(delivery.context?.some(note => note.includes('TaskStop denied for task test-agent'))).toBe(true)
   world.stopErrors.delete('workflow-task')
   world.now += MINUTE
   await measure($, world, 86)
@@ -1729,32 +1604,8 @@ test('breaker checks registered Workflow, Agent, teammate and command-fork tasks
   expect(world.stops.slice(3)).toEqual(['workflow-task'])
 })
 
-test('an idle coordinator gets the pace prompt and the second event goes to notices', async ($, on) => {
+test('a confirmed breaker stop queues a notice even without a pace reading', async ($, on) => {
   const world = setup(on)
-  world.surfaces = ['terminal']
-  await start($)
-  await $.tool.call(WORKFLOW)
-  await measure($, world, 20)
-  let release!: () => void
-  world.wakeGate = new Promise(resolve => { release = resolve })
-  world.now += 10 * MINUTE
-  await measure($, world, 80)
-  await waitForBackground(() => world.wakePrompts.length === 1)
-  expect(world.wakePrompts[0]?.includes('full in 4 min')).toBe(true)
-  release()
-  await waitForBackground(() => world.records.flat().some(row => row.type === 'wake' && row.outcome === 'prompt'))
-  world.now += MINUTE
-  await measure($, world, 85)
-  await waitForBackground(() => world.toasts.some(note => note.includes('Stopped task workflow-task')))
-  const prompt = await $.prompt.submit({ text: 'Continue', origin: ORIGIN, wait: false })
-  expect(prompt.context?.some(note => note.includes('workflow-task') && note.includes('wf_test') &&
-    note.includes('resumeFromRunId') && note.includes('keep a hand-off note'))).toBe(true)
-  expect(world.wakePrompts.length).toBe(1)
-})
-
-test('a confirmed breaker stop wakes the idle coordinator even without a pace reading', async ($, on) => {
-  const world = setup(on)
-  world.surfaces = ['terminal']
   await start($)
   await measure($, world, 20)
   await $.tool.call(WORKFLOW)
@@ -1762,22 +1613,21 @@ test('a confirmed breaker stop wakes the idle coordinator even without a pace re
   world.stopGate = new Promise(resolve => { release = resolve })
   await measure($, world, 85)
   await waitForBackground(() => world.stops.length === 1)
-  expect(world.wakePrompts).toEqual([])
   release()
-  await waitForBackground(() => world.wakePrompts.length === 1)
-  expect(world.wakePrompts[0]?.includes('Stopped task workflow-task (run wf_test')).toBe(true)
-  expect(world.wakePrompts[0]?.includes('pace unknown')).toBe(true)
+  await waitForBackground(() => world.records.flat().some(row => row.type === 'breaker'))
+  const prompt = await $.prompt.submit({ text: 'Continue', origin: ORIGIN, wait: false })
+  const notice = prompt.context?.find(note => note.includes('Stopped task workflow-task (run wf_test'))
+  expect(notice).toContain('pace unknown')
+  expect(notice).toContain('resumeFromRunId')
 })
 
-test('a clear gives the new conversation its own breaker wake in the same quota window', async ($, on) => {
+test('a clear gives the new conversation its own breaker notice in the same quota window', async ($, on) => {
   const world = setup(on)
-  world.surfaces = ['terminal']
   await start($)
   await measure($, world, 20)
   await $.tool.call(WORKFLOW)
   world.now += 10 * MINUTE
   await measure($, world, 80)
-  await waitForBackground(() => world.wakePrompts.length === 1)
 
   await $.session.end({ reason: 'clear', sessionId: world.sessionId, resume: { id: world.sessionId } })
   world.sessionId = 'new-conversation'
@@ -1785,8 +1635,9 @@ test('a clear gives the new conversation its own breaker wake in the same quota 
   await $.tool.call(WORKFLOW)
   world.now += MINUTE
   await measure($, world, 85)
-  await waitForBackground(() => world.wakePrompts.length === 2)
-  expect(world.wakePrompts[1]).toContain('Stopped task new-workflow-task')
+  await waitForBackground(() => world.records.flat().some(row => row.type === 'breaker'))
+  const prompt = await $.prompt.submit({ text: 'Continue', origin: ORIGIN, wait: false })
+  expect(prompt.context?.join(' ')).toContain('Stopped task new-workflow-task')
   expect(world.stops).toEqual(['new-workflow-task'])
 })
 
@@ -1798,9 +1649,11 @@ test('a workflow stop denial shows its run without resume advice and fills in a 
   await measure($, world, 20)
   await $.tool.call(WORKFLOW)
   await measure($, world, 85)
-  await waitForBackground(() => world.toasts.length === 1)
-  expect(world.toasts[0]).toContain('TaskStop denied for task workflow-task (run wf_test). Permission denied.')
-  expect(world.toasts[0]).not.toContain('resumeFromRunId')
+  await waitForBackground(() => world.records.flat().some(row => row.type === 'breaker'))
+  const result = await $.tool.call({ tool: 'Bash', command: 'true' })
+  const note = result.context?.find(note => note.includes('TaskStop denied'))
+  expect(note).toContain('TaskStop denied for task workflow-task (run wf_test). Permission denied.')
+  expect(note).not.toContain('resumeFromRunId')
   expect(world.records.flat()).toContainEqual({ type: 'breaker', session: 'test-session', outcome: 'denied',
     task_id: 'workflow-task', run_id: 'wf_test', reason: null })
   expect(world.stops).toEqual([])
@@ -1808,7 +1661,6 @@ test('a workflow stop denial shows its run without resume advice and fills in a 
 
 test('pace always queues a warning even without registered tasks', async ($, on) => {
   const world = setup(on)
-  world.surfaces = ['terminal']
   await start($)
   await measure($, world, 20)
   world.now += 10 * MINUTE
@@ -1818,63 +1670,10 @@ test('pace always queues a warning even without registered tasks', async ($, on)
   await measure($, world, 81)
   const next = await $.prompt.submit({ text: 'Again', origin: ORIGIN, wait: false })
   expect(next.context?.some(note => note.includes('window will fill before reset')) ?? false).toBe(false)
-  expect(world.wakePrompts).toEqual([])
-})
-
-for (const name of ['busy', 'no surface', 'wake disabled'] as const) {
-  test(`pace wake queues a notice when ${name}`, { options: { wake: name !== 'wake disabled' } }, async ($, on) => {
-    const world = setup(on)
-    if (name !== 'no surface') world.surfaces = ['terminal']
-    await start($)
-    if (name === 'busy') await $.turn.start({ text: 'Working', turnId: 'main' })
-    await measure($, world, 20)
-    await $.tool.call(WORKFLOW)
-    world.now += 10 * MINUTE
-    await measure($, world, 80)
-    await waitForBackground(() => world.records.flat().some(row => row.type === 'wake' && row.outcome === 'notice'))
-    expect(world.wakePrompts).toEqual([])
-    expect(world.toasts.length).toBe(name === 'wake disabled' ? 0 : 1)
-    const prompt = await $.prompt.submit({ text: 'Continue', origin: ORIGIN, wait: false })
-    expect(prompt.context?.some(note => note.includes('window will fill before reset'))).toBe(true)
-    expect(prompt.context?.some(note => note.includes('keep a hand-off note'))).toBe(true)
-  })
-}
-
-test('a pace crossing at admission defers wake until measure or main turn completion', async ($, on) => {
-  const world = setup(on)
-  world.surfaces = ['terminal']
-  await start($)
-  await measure($, world, 20)
-  await $.tool.call(WORKFLOW)
-  await $.turn.start({ turnId: 'main', text: 'Working' })
-  world.now += 10 * MINUTE
-  world.usage = [{ kind: 'five_hour', percentUsed: 80, resetsAt: RESET }]
-  expect((await $.agent.spawn(WORKFLOW_SPAWN)).deny?.includes('80%')).toBe(true)
-  await completeTurn($, 'subagent', 'workflow-child')
-  expect(world.wakePrompts).toEqual([])
-  await completeTurn($, 'main')
-  await waitForBackground(() => world.wakePrompts.length === 1)
-  await measure($, world, 80)
-  expect(world.wakePrompts.length).toBe(1)
-})
-
-test('a pace crossing at admission wakes on the next measure', async ($, on) => {
-  const world = setup(on)
-  world.surfaces = ['terminal']
-  await start($)
-  await measure($, world, 20)
-  await $.tool.call(WORKFLOW)
-  world.now += 10 * MINUTE
-  world.usage = [{ kind: 'five_hour', percentUsed: 80, resetsAt: RESET }]
-  expect((await $.agent.spawn(WORKFLOW_SPAWN)).deny?.includes('80%')).toBe(true)
-  expect(world.wakePrompts).toEqual([])
-  await measure($, world, 80)
-  await waitForBackground(() => world.wakePrompts.length === 1)
 })
 
 test('off passes spawns and keeps task registration without protection or telemetry', { options: { mode: 'off' } }, async ($, on) => {
   const world = setup(on)
-  world.surfaces = ['terminal']
   await start($)
   await measure($, world, 20)
   await $.tool.call(WORKFLOW)
@@ -1883,7 +1682,6 @@ test('off passes spawns and keeps task registration without protection or teleme
   expect((await $.agent.spawn(WORKFLOW_SPAWN)).deny).toBe(undefined)
   await waitForBackground(() => world.background.get('test-session')?.tasks[0]?.id === 'workflow-task')
   expect(world.checks).toEqual([])
-  expect(world.wakePrompts).toEqual([])
   expect(world.records).toEqual([])
 })
 
@@ -1904,746 +1702,4 @@ test('the row queue uses one writer and drops the oldest entries above 500', asy
   expect(batch[499]).toEqual(expect.objectContaining({ model: 'test-503' }))
   expect(world.maxWriters).toBe(1)
   expect(world.logs.some(log => log.includes('dropped 3 oldest rows'))).toBe(true)
-})
-
-const STAGE_SCHEMA = { type: 'object', properties: { note: { type: 'string' } }, required: ['note'], additionalProperties: false }
-const STAGE_BRIEF = 'Review 检查.\r\n'
-const EXPLICIT_STAGE = { executor: 'codex', schema: STAGE_SCHEMA }
-
-function stageSpawn(fields: Record<string, unknown> = {}) {
-  const contract = JSON.stringify({ v: 1, id: 'stage-one', ...fields })
-  return { ...WORKFLOW_SPAWN, prompt: STAGE_BRIEF + '```crossfeed-stage\r\n' + contract + '\r\n```\r\n' }
-}
-
-async function stageStart($: Engine, world: ReturnType<typeof setup>, fields = {}, agentId = 'stage-agent') {
-  world.nextAgentId = agentId
-  const ran = await $.agent.spawn(stageSpawn(fields))
-  expect(ran.deny).toBe(undefined)
-  const prompt = world.spawns.at(-1)!.prompt
-  expect(prompt.includes('crossfeed-route: ')).toBe(true)
-  await $.turn.start({ text: prompt, turnId: agentId, agentId })
-}
-
-async function stageStep($: Engine, agentId: string, index = 0) {
-  const stream = $.turn.step({ turnId: agentId, agentId, index, model: 'opus', messageCount: 10 })
-  const chunks: TurnStepChunk[] = []
-  // A hook that answers without next() ends the generator with its own result;
-  // `stream.result` only settles with what beneath returned.
-  for (let step = await stream.next(); ; step = await stream.next()) {
-    if (step.done) return { chunks, result: step.value }
-    chunks.push(step.value)
-  }
-}
-
-function stageGate() {
-  let resolve = () => {}
-  const promise = new Promise<void>(done => { resolve = done })
-  return { promise, resolve }
-}
-
-function stageQuota(used_percent: number) {
-  return processResult(JSON.stringify({ ...QUOTA, windows: [{ ...QUOTA.windows[0], used_percent }] }))
-}
-
-test('explicit stages stash the brief and schema and launch the exact allowed command', { options: {
-  codexStopPercent: 80, model: "model'one", effort: 'medium', timeoutMinutes: 12,
-} }, async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 5, resetsAt: RESET }]
-  world.stashes.push(processResult('/tmp/检查 brief.md\n'), processResult('/tmp/schema.json\n'))
-  world.stageFile = '\ufeff{\r\n"note":"完整 naïve"\r\n}\r\n'
-  await start($)
-  await stageStart($, world, { ...EXPLICIT_STAGE, kind: 'research' })
-  expect(world.processes.filter(p => p.argv[3] === 'stash').map(p => p.stdin)).toEqual([
-    STAGE_BRIEF, JSON.stringify(STAGE_SCHEMA),
-  ])
-  const script = world.processes[0]!.argv[2]!
-  const { chunks, result } = await stageStep($, 'stage-agent')
-  expect(world.stageChecks).toEqual([
-    `python3 -I ${script} run --kind research --tier B --json --slots 8 --heartbeat 60 --dir '/tmp/检查 project' --brief-file '/tmp/检查 brief.md' --output-schema /tmp/schema.json --codex-stop 80 --model 'model'\\''one' --effort medium --timeout 12`,
-  ])
-  expect(world.stageLaunches).toEqual([{
-    argv: ['python3', '-I', script, 'run', '--kind', 'research', '--tier', 'B', '--json', '--slots', '8', '--heartbeat', '60', '--dir', CWD,
-      '--brief-file', '/tmp/检查 brief.md', '--output-schema', '/tmp/schema.json', '--codex-stop', '80',
-      '--model', "model'one", '--effort', 'medium', '--timeout', '12'],
-    env: { CLAUDE_CODE_SESSION_ID: 'test-session' },
-  }])
-  expect(world.stageReads).toEqual([STAGE_PATH])
-  const tool = result.toolUses[0]!
-  expect(tool).toEqual(expect.objectContaining({ name: 'StructuredOutput', input: { note: '完整 naïve' } }))
-  expect(chunks).toEqual([
-    { kind: 'tool', index: 0, id: expect.any(String), name: 'StructuredOutput' },
-    { kind: 'input', index: 0, json: world.stageFile.trim() },
-    { kind: 'stop', stopReason: 'tool_use', usage: null },
-  ])
-  expect(world.claudeSteps).toEqual([])
-  expect(world.records.flat()).toEqual([])
-  await completeTurn($, 'stage-agent', 'stage-agent')
-  await waitForBackground(() => world.records.flat().length === 1)
-  expect(world.records.flat()).toEqual([{ type: 'spawn', session: 'test-session', origin: 'workflow',
-    run_id: 'wf_test', agent_index: 2, model: WORKFLOW_SPAWN.model ?? null, outcome: 'stage-codex' }])
-})
-
-test('auto stage admission follows the short window and tier decision', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 5, resetsAt: RESET }]
-  await start($)
-  const review = stageSpawn()
-  await $.agent.spawn(review)
-  expect(world.spawns.at(-1)?.prompt).toBe(review.prompt)
-  expect(world.stageChecks).toEqual([])
-  await stageStart($, world, { kind: 'task' }, 'task-agent')
-  expect(world.stageChecks.at(-1)?.includes('--kind task --tier A')).toBe(true)
-  await measure($, world, 80)
-  await stageStart($, world, { kind: 'research' }, 'research-agent')
-  expect(world.stageChecks.at(-1)?.includes('--kind research --tier B')).toBe(true)
-  world.now += 6 * MINUTE
-  world.quota = stageQuota(84.9)
-  await measure($, world, 86)
-  await stageStart($, world, { kind: 'task' }, 'short-agent')
-  expect(world.stageChecks.at(-1)?.includes('--kind task --tier A')).toBe(true)
-})
-
-test('stage prerequisites preserve auto admission and explain explicit refusals', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 86, resetsAt: RESET }]
-  for (const [name, reason] of [
-    ['zero', 'Codex weekly use is 85%'], ['unknown', 'no Codex reading'], ['brief', 'could not save the stage brief'],
-    ['schema', 'could not save the stage schema'], ['deny', 'a Bash deny rule'], ['ask', 'Bash(python3 -I '],
-  ] as const) {
-    world.quota = name === 'zero' ? stageQuota(85) : name === 'unknown' ? processResult('', 1) : stageQuota(18)
-    world.stageVerdict = name === 'deny' || name === 'ask' ? name : 'allow'
-    world.rejectStash = name === 'brief'
-    if (name === 'schema') world.stashes.push(world.stash, processResult('', 1))
-    await start($)
-    const explicit = await $.agent.spawn(stageSpawn(EXPLICIT_STAGE))
-    expect(explicit.deny?.includes(reason)).toBe(true)
-    if (name === 'ask') expect(explicit.deny?.includes(' run *)')).toBe(true)
-    if (name === 'schema') world.stashes.push(world.stash, processResult('', 1))
-    const auto = await $.agent.spawn(stageSpawn({ schema: STAGE_SCHEMA }))
-    expect(auto.deny?.includes('refuses new background Claude agents')).toBe(true)
-  }
-  expect(world.spawns).toEqual([])
-  expect(world.stageChecks.length).toBe(4)
-  expect(world.stageLaunches).toEqual([])
-  world.stageVerdict = 'deny'
-  await measure($, world, 5)
-  const auto = stageSpawn({ kind: 'task' })
-  expect((await $.agent.spawn(auto)).deny).toBe(undefined)
-  expect(world.spawns.at(-1)?.prompt).toBe(auto.prompt)
-})
-
-test('missing stage launch prerequisites refuse Codex and preserve ordinary auto admission', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 80, resetsAt: RESET }]
-  await start($)
-  for (const [failure, reason] of [
-    ['directory', 'could not determine the session directory'],
-    ['stash', 'could not save the stage brief'],
-    ['permission', 'could not check Bash permission'],
-  ] as const) {
-    world.failCwd = failure === 'directory'
-    world.rejectStash = failure === 'stash'
-    world.failStageCheck = failure === 'permission'
-    const explicit = stageSpawn(EXPLICIT_STAGE)
-    expect((await $.agent.spawn(explicit)).deny?.includes(reason)).toBe(true)
-    const auto = stageSpawn()
-    expect((await $.agent.spawn(auto)).deny).toBe(undefined)
-    expect(world.spawns.at(-1)?.prompt).toBe(auto.prompt)
-  }
-  expect(world.spawns.length).toBe(3)
-  expect(world.stageChecks.length).toBe(2)
-  expect(world.stageLaunches).toEqual([])
-})
-
-test('concurrent explicit stages await the same stale quota refresh', async ($, on) => {
-  const world = setup(on)
-  await start($)
-  world.now += 16 * MINUTE
-  const gate = stageGate()
-  world.quotaGate = gate.promise
-  const probes = () => world.sequence.filter(name => name === 'quota').length
-  const count = probes()
-  const first = $.agent.spawn(stageSpawn({ ...EXPLICIT_STAGE, id: 'first' }))
-  try {
-    await waitForBackground(() => probes() === count + 1)
-    const second = $.agent.spawn(stageSpawn({ ...EXPLICIT_STAGE, id: 'second' }))
-    for (let index = 0; index < 100; index++) await Promise.resolve()
-    expect(probes()).toBe(count + 1)
-    gate.resolve()
-    for (const result of await Promise.all([first, second])) expect(result.deny).toBe(undefined)
-    expect(world.spawns.length).toBe(2)
-    expect(world.spawns.every(spawn => spawn.prompt.includes('crossfeed-route: '))).toBe(true)
-    expect(world.stageChecks.length).toBe(2)
-    expect(probes()).toBe(count + 1)
-  } finally {
-    gate.resolve()
-    await first
-  }
-})
-
-test('contract refusal precedes background admission and ignores other agent types and off mode', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 86, resetsAt: RESET }]
-  await start($)
-  const invalid = stageSpawn({ executor: 'codex' })
-  expect((await $.agent.spawn(invalid)).deny?.includes('requires schema')).toBe(true)
-  expect((await $.agent.spawn({ ...SPAWN, prompt: invalid.prompt })).deny).toBe(undefined)
-  await command($, 'off')
-  expect((await $.agent.spawn(invalid)).deny).toBe(undefined)
-  expect(world.spawns.at(-1)?.prompt).toBe(invalid.prompt)
-  expect(world.stageChecks).toEqual([])
-})
-
-for (const approveStages of [false, true]) {
-  test(`stage permission verdicts with approveStages ${approveStages}`, { options: { approveStages } }, async ($, on) => {
-    const world = setup(on)
-    world.usage = [{ kind: 'five_hour', percentUsed: 80, resetsAt: RESET }]
-    world.stageFile = '{"note":"done"}'
-    await start($)
-    for (const verdict of ['allow', 'ask', 'deny'] as const) {
-      world.stageVerdict = verdict
-      for (const executor of ['auto', 'codex'] as const) {
-        const e = stageSpawn({ executor, schema: STAGE_SCHEMA })
-        const agentId = verdict + '-' + executor
-        world.nextAgentId = agentId
-        const count = world.spawns.length
-        const launched = world.stageLaunches.length
-        const result = await $.agent.spawn(e)
-        if (verdict === 'allow' || (verdict === 'ask' && approveStages)) {
-          expect(result.deny).toBe(undefined)
-          const prompt = world.spawns[count]!.prompt
-          expect(prompt.includes('crossfeed-route: ')).toBe(true)
-          await $.turn.start({ text: prompt, turnId: agentId, agentId })
-          expect((await stageStep($, agentId)).result.stopReason).toBe('tool_use')
-          expect(world.stageLaunches.length).toBe(launched + 1)
-          await completeTurn($, agentId, agentId)
-        } else if (executor === 'auto') {
-          expect(result.deny).toBe(undefined)
-          expect(world.spawns[count]?.prompt).toBe(e.prompt)
-          expect(world.stageLaunches.length).toBe(launched)
-        } else {
-          expect(world.spawns.length).toBe(count)
-          expect(world.stageLaunches.length).toBe(launched)
-          if (verdict === 'deny') expect(result.deny?.includes('a Bash deny rule')).toBe(true)
-          else {
-            expect(result.deny?.includes('approveStages in /plugin configure')).toBe(true)
-            expect(result.deny?.includes('outside auto permission mode allow Bash(python3 -I ')).toBe(true)
-            expect(result.deny?.includes(' run *)')).toBe(true)
-          }
-        }
-      }
-    }
-    expect(world.stageChecks.length).toBe(6)
-  })
-}
-
-test('a non-strict schema goes into the brief, Codex answers in the wrapper, and the value passes through unchanged', async ($, on) => {
-  const world = setup(on)
-  const schema = { type: 'object', properties: { note: { type: 'string' }, '检查': { type: ['integer', 'null'] } } }
-  const value = { '检查': null, extra: 'kept' }
-  world.stageFile = JSON.stringify({ answer: JSON.stringify(value) }) + '\r\n'
-  await start($)
-  await stageStart($, world, { executor: 'codex', schema })
-  const stashes = world.processes.filter(p => p.argv[3] === 'stash')
-  expect(stashes.map(s => s.stdin)).toEqual([
-    STAGE_BRIEF + '\n\nSchema:\n' + JSON.stringify(schema) +
-      '\n\nYour final message is a JSON object with one field, `answer`: a string holding the JSON value that satisfies this schema.',
-    JSON.stringify({ type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'], additionalProperties: false }),
-  ])
-  const response = await stageStep($, 'stage-agent')
-  expect(world.stageLaunches[0]?.argv.includes('--output-schema')).toBe(true)
-  expect(response.result.toolUses[0]).toEqual(expect.objectContaining({ name: 'StructuredOutput', input: value }))
-  expect(response.chunks).toEqual([
-    { kind: 'tool', index: 0, id: expect.any(String), name: 'StructuredOutput' },
-    { kind: 'input', index: 0, json: JSON.stringify(value) },
-    { kind: 'stop', stopReason: 'tool_use', usage: null },
-  ])
-})
-
-test('only an issued nonce binds a text stage before the spawn result', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 86, resetsAt: RESET }]
-  await start($)
-  await $.turn.start({ text: 'crossfeed-route: 00000000-0000-0000-0000-000000000000', turnId: 'unknown', agentId: 'unknown' })
-  expect((await stageStep($, 'unknown')).result.answer).toBe('Claude answer')
-  const gate = stageGate()
-  world.spawnGate = gate.promise
-  world.nextAgentId = 'early-agent'
-  const pending = $.agent.spawn(stageSpawn())
-  try {
-    await waitForBackground(() => world.spawns.length === 1)
-    const prompt = world.spawns[0]!.prompt
-    await $.turn.start({ text: 'Wrapper\n' + prompt.split('\n').map(line => '  ' + line).join('\n'),
-      turnId: 'early-agent', agentId: 'early-agent' })
-    const { chunks, result } = await stageStep($, 'early-agent')
-    expect(result.answer).toBe(`${STAGE_FILE}\n${STAGE_FOOTER}`)
-    expect(chunks).toEqual([{ kind: 'text', index: 0, text: result.answer },
-      { kind: 'stop', stopReason: 'end_turn', usage: null }])
-    expect(world.stageReads).toEqual([STAGE_PATH])
-    await completeTurn($, 'early-agent', 'early-agent')
-    await $.turn.start({ text: prompt, turnId: 'replay', agentId: 'replay' })
-    expect((await stageStep($, 'replay')).result.answer).toBe('crossfeed-stage-failed: stage-one: the stage already ran under another agent')
-  } finally {
-    gate.resolve()
-    await pending
-  }
-  await waitForBackground(() => world.records.flat().length === 1)
-  expect(world.records.flat().map(row => row.outcome)).toEqual(['stage-codex'])
-  expect(world.stageLaunches.length).toBe(1)
-})
-
-test('a new step after StructuredOutput fails without rerunning the stage on Claude', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 80, resetsAt: RESET }]
-  world.stageFile = '{"note":"r"}'
-  await start($)
-  for (const [agent, fields, short] of [
-    ['auto-open', { schema: STAGE_SCHEMA }, false],
-    ['explicit-open', EXPLICIT_STAGE, false],
-    ['auto-short', { schema: STAGE_SCHEMA }, true],
-  ] as const) {
-    await stageStart($, world, fields, agent)
-    expect((await stageStep($, agent)).result.stopReason).toBe('tool_use')
-    if (short) await measure($, world, 86)
-    for (const index of [1, 2]) {
-      const { result } = await stageStep($, agent, index)
-      expect(result.answer).toBe('crossfeed-stage-failed: stage-one: StructuredOutput was rejected')
-      expect(result.toolUses).toEqual([])
-    }
-    await completeTurn($, agent, agent)
-  }
-  await waitForBackground(() => world.records.flat().length === 3)
-  expect(world.records.flat().map(row => row.outcome)).toEqual(['stage-failed', 'stage-failed', 'stage-failed'])
-  expect(world.claudeSteps).toEqual([])
-  expect(world.stageLaunches.length).toBe(3)
-})
-
-test('dispatcher failures report non-zero exit, not-started, invalid JSON and spawn faults', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 86, resetsAt: RESET }]
-  await start($)
-  for (const [code, status, fields, fault, reason] of [
-    [1, 'failed', {}, false, 'Codex job failed (exit 1)'],
-    [75, 'not-started', {}, false, 'Codex job did not start'],
-    [0, 'done', EXPLICIT_STAGE, false, 'the final message is not JSON'],
-    [0, 'done', EXPLICIT_STAGE, true, 'stage dispatch failed'],
-  ] as const) {
-    world.stageCode = code
-    world.stageStdout = JSON.stringify({ ...STAGE_RESPONSE, status, exit: code })
-    world.stageFile = '\ufeff\r\n{invalid}'
-    world.stageSpawnFault = fault
-    await stageStart($, world, fields)
-    const { result } = await stageStep($, 'stage-agent')
-    expect(result.answer).toBe('crossfeed-stage-failed: stage-one: ' + reason)
-    expect(result.toolUses).toEqual([])
-    await completeTurn($, 'stage-agent', 'stage-agent')
-  }
-  await waitForBackground(() => world.records.flat().length === 4)
-  expect(world.records.flat().map(row => row.outcome)).toEqual(Array(4).fill('stage-failed'))
-  expect(world.claudeSteps).toEqual([])
-})
-
-test('stage heartbeats share a thinking block before text and StructuredOutput', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 86, resetsAt: RESET }]
-  world.stageStderr = ['diagnostics\ncrossfeed: heart', 'beat\r', '\ncrossfeed: heartbeat\ncrossfeed: heartbeat ignored\n']
-  const thinking = { kind: 'thinking', index: 0, text: 'Waiting for the Codex job.\n' }
-  await start($)
-  await stageStart($, world, {}, 'heartbeat-text')
-  const text = await stageStep($, 'heartbeat-text')
-  expect(text.chunks).toEqual([thinking, thinking, { kind: 'text', index: 1, text: text.result.answer },
-    { kind: 'stop', stopReason: 'end_turn', usage: null }])
-  expect(text.result.answer).toBe(`${STAGE_FILE}\n${STAGE_FOOTER}`)
-  world.stageFile = '{"note":"schema result"}'
-  await stageStart($, world, EXPLICIT_STAGE, 'heartbeat-schema')
-  const schema = await stageStep($, 'heartbeat-schema')
-  expect(schema.chunks).toEqual([thinking, thinking,
-    { kind: 'tool', index: 1, id: expect.any(String), name: 'StructuredOutput' },
-    { kind: 'input', index: 1, json: world.stageFile },
-    { kind: 'stop', stopReason: 'tool_use', usage: null }])
-  expect(schema.result.toolUses[0]).toEqual(expect.objectContaining({ name: 'StructuredOutput', input: { note: 'schema result' } }))
-  expect(schema.result.index).toBe(0)
-  expect(world.claudeSteps).toEqual([])
-})
-
-test('stage progress becomes thinking and prevents a late fallback', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 80, resetsAt: RESET }]
-  world.stageStderr = ['diagnostics\ncrossfeed: prog', 'ress ran pytest (exit 0)\r', '\ncrossfeed: progress searched 测试\n']
-  const progress = [{ kind: 'thinking', index: 0, text: 'Codex: ran pytest (exit 0)\n' },
-    { kind: 'thinking', index: 0, text: 'Codex: searched 测试\n' }]
-  await start($)
-  await stageStart($, world, {}, 'progress-ok')
-  const success = await stageStep($, 'progress-ok')
-  expect(success.chunks).toEqual([...progress, { kind: 'text', index: 1, text: success.result.answer },
-    { kind: 'stop', stopReason: 'end_turn', usage: null }])
-  world.stageCode = 1
-  world.stageStdout = JSON.stringify({ ...STAGE_RESPONSE, status: 'failed', exit: 1 })
-  await stageStart($, world, {}, 'progress-failed')
-  const failure = await stageStep($, 'progress-failed')
-  expect(failure.result.answer).toBe('crossfeed-stage-failed: stage-one: Codex job failed (exit 1)')
-  expect(failure.chunks).toEqual([...progress, { kind: 'text', index: 1, text: failure.result.answer },
-    { kind: 'stop', stopReason: 'end_turn', usage: null }])
-  expect(world.claudeSteps).toEqual([])
-})
-
-test('missing Codex permits silent fallback but BOM-prefixed progress blocks it', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 80, resetsAt: RESET }]
-  world.stageCode = 127
-  world.stageStdout = JSON.stringify({ ...STAGE_RESPONSE, status: 'not-started', exit: 127 })
-  await start($)
-  world.stageStderr = ['crossfeed: codex executable not found\n']
-  await stageStart($, world, {}, 'missing')
-  expect((await stageStep($, 'missing')).result.answer).toBe('Claude answer')
-  expect((await stageStep($, 'missing', 1)).result.answer).toBe('Claude answer')
-  await completeTurn($, 'missing', 'missing')
-  world.stageStderr = ['\ufeffcrossfeed: pro', 'gress searched 检查\r', '\n']
-  await stageStart($, world, {}, 'with-progress')
-  const failure = await stageStep($, 'with-progress')
-  expect(failure.result.answer).toBe('crossfeed-stage-failed: stage-one: Codex job did not start')
-  expect(failure.chunks).toEqual([
-    { kind: 'thinking', index: 0, text: 'Codex: searched 检查\n' },
-    { kind: 'text', index: 1, text: failure.result.answer },
-    { kind: 'stop', stopReason: 'end_turn', usage: null },
-  ])
-  await completeTurn($, 'with-progress', 'with-progress')
-  await waitForBackground(() => world.records.flat().length === 2)
-  expect(world.records.flat().map(row => row.outcome)).toEqual(['stage-fallback', 'stage-failed'])
-  expect(world.claudeSteps).toEqual([0, 1])
-})
-
-test('a confirmed non-start falls back independently of change fields', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 80, resetsAt: RESET }]
-  world.stageCode = 75
-  await start($)
-  world.stageStdout = JSON.stringify({ status: 'not-started', codex_edited: ['a.txt'], observed: ['b.txt'], head_moved: true })
-  await stageStart($, world, {}, 'not-started')
-  expect((await stageStep($, 'not-started')).result.answer).toBe('Claude answer')
-  await completeTurn($, 'not-started', 'not-started')
-  await waitForBackground(() => world.records.flat().length === 1)
-  expect(world.records.flat()[0]).toEqual(expect.objectContaining({ outcome: 'stage-fallback' }))
-  expect(world.claudeSteps).toEqual([0])
-})
-
-test('a fault caught after launch gives a stage failure without calling next', async () => {
-  const active = createCore(DEFAULTS, '/tmp/crossfeed.py')
-  const route = { nonce: 'a1', id: 'fault', executor: 'auto', kind: 'review', argv: [],
-    row: { type: 'spawn', session: null, origin: 'workflow', run_id: null, agent_index: null, model: null },
-  } as const
-  active.stages.bind('fault-agent', active.stages.issue(route, 'review'))
-  expect(active.stages.start('fault-agent', route)).toBe(true)
-  const $ = { ui: { log() {}, async status() {} }, clock: { async now() { return BASE } } } as unknown as EngineInterface
-  let calls = 0
-  const next = Object.assign(() => { calls++; throw new Error('unexpected Claude continuation') }, {
-    called: false, signal: new AbortController().signal, event: 'turn.step', error: { message: 'late fault' },
-  }) as unknown as StreamNext<'turn.step'> & Caught
-  const rows: BackgroundRow[] = []
-  const stream = failOpenStep($, { agentId: 'fault-agent', turnId: 'test', index: 0, model: 'opus', messageCount: 1 },
-    next, active, row => rows.push(row))
-  const first = await stream.next()
-  expect(first.value).toEqual({ kind: 'text', index: 0, text: 'crossfeed-stage-failed: fault: stage hook failed' })
-  await stream.next()
-  await stream.next()
-  expect(calls).toBe(0)
-  expect(active.stages.status()).toBe(undefined)
-  expect(rows.map(row => row.outcome)).toEqual(['stage-failed'])
-})
-
-test('a worktree spawn stays on Claude in auto and refuses explicit Codex', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 80, resetsAt: RESET }]
-  await start($)
-  const auto = { ...stageSpawn(), isolation: 'worktree' }
-  const explicit = { ...stageSpawn(EXPLICIT_STAGE), isolation: 'worktree' }
-  expect((await $.agent.spawn(auto)).deny).toBe(undefined)
-  expect(world.spawns.at(-1)?.prompt).toBe(auto.prompt)
-  expect((await $.agent.spawn(explicit)).deny)
-    .toBe('crossfeed-stage-failed: stage-one: stage uses worktree isolation; Codex would run in the session checkout')
-  expect(world.stageChecks).toEqual([])
-  expect(world.stageLaunches).toEqual([])
-})
-
-test('worktree isolation reported separately still prevents dispatch', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 80, resetsAt: RESET }]
-  on('vcs.isolate', () => ({ deny: 'test fixture does not create a worktree' }))
-  await start($)
-  for (const [agentId, fields, answer] of [
-    ['worktree-auto', {}, 'Claude answer'],
-    ['worktree-codex', EXPLICIT_STAGE, 'crossfeed-stage-failed: stage-one: stage uses worktree isolation; Codex would run in the session checkout'],
-  ] as const) {
-    await stageStart($, world, fields, agentId)
-    await $.vcs.isolate({ agentId, for: 'agent', name: agentId, from: CWD, base: 'head' })
-    expect((await stageStep($, agentId)).result.answer).toBe(answer)
-    await completeTurn($, agentId, agentId)
-  }
-  expect(world.stageLaunches).toEqual([])
-})
-
-test('stage status shows starts and the latest action across concurrent stages', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 86, resetsAt: RESET }]
-  const firstProgress = stageGate(), secondProgress = stageGate()
-  const firstExit = stageGate(), secondExit = stageGate()
-  world.stageGates = [firstProgress.promise, secondProgress.promise]
-  world.stageExitGates = [firstExit.promise, secondExit.promise]
-  const displayed = (suffix: string) => world.statuses.at(-1)?.endsWith(suffix) === true
-  const stages: ReturnType<typeof stageStep>[] = []
-  await start($)
-  try {
-    await stageStart($, world, { id: 'first' }, 'first-agent')
-    stages.push(stageStep($, 'first-agent'))
-    await waitForBackground(() => world.stageLaunches.length === 1)
-    expect(displayed(' · codex stages 1 · first: started')).toBe(true)
-    world.stageStderr = ['crossfeed: progress ran pytest (exit 0)\n', 'crossfeed: heartbeat\n']
-    firstProgress.resolve()
-    await waitForBackground(() => displayed(' · codex stages 1 · first: ran pytest (exit 0)'))
-    await stageStart($, world, { id: 'second' }, 'second-agent')
-    stages.push(stageStep($, 'second-agent'))
-    await waitForBackground(() => world.stageLaunches.length === 2)
-    expect(displayed(' · codex stages 2 · first: ran pytest (exit 0)')).toBe(true)
-    world.stageStderr = ['crossfeed: progress searched changes\n']
-    secondProgress.resolve()
-    await waitForBackground(() => displayed(' · codex stages 2 · second: searched changes'))
-    await command($, 'off')
-    expect(world.statuses.at(-1)).toBe('crossfeed off')
-    await command($, 'auto')
-    expect(displayed(' · codex stages 2 · second: searched changes')).toBe(true)
-    secondExit.resolve()
-    await stages[1]
-    expect(displayed(' · codex stages 1 · first: ran pytest (exit 0)')).toBe(true)
-    firstExit.resolve()
-    await stages[0]
-    expect(world.statuses.at(-1)?.includes(' · codex stages ')).toBe(false)
-  } finally {
-    firstProgress.resolve()
-    secondProgress.resolve()
-    firstExit.resolve()
-    secondExit.resolve()
-    await Promise.all(stages)
-  }
-})
-
-test('stage status clears on failure and Claude fallback', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 80, resetsAt: RESET }]
-  await start($)
-  for (const [agent, kind, answer] of [
-    ['task', 'task', 'crossfeed-stage-failed: stage-one: Codex job failed (exit 1)'],
-    ['review', 'review', 'Claude answer'],
-  ] as const) {
-    world.stageCode = kind === 'task' ? 1 : 127
-    world.stageStdout = JSON.stringify({ ...STAGE_RESPONSE, status: kind === 'task' ? 'failed' : 'not-started', exit: world.stageCode })
-    const before = world.statuses.length
-    await stageStart($, world, { kind }, agent)
-    expect((await stageStep($, agent)).result.answer).toBe(answer)
-    expect(world.statuses.slice(before).some(status => status?.endsWith(' · codex stages 1 · stage-one: started'))).toBe(true)
-    expect(world.statuses.at(-1)?.includes(' · codex stages ')).toBe(false)
-  }
-})
-
-test('an aborted stage clears status and ignores late progress', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 86, resetsAt: RESET }]
-  world.stageStderr = ['crossfeed: progress late update\n']
-  const gate = stageGate()
-  world.stageGates = [gate.promise]
-  await start($)
-  const agentId = 'aborted-stage'
-  await stageStart($, world, {}, agentId)
-  const pending = stageStep($, agentId)
-  try {
-    await waitForBackground(() => world.stageLaunches.length === 1)
-    expect(world.statuses.at(-1)?.endsWith(' · codex stages 1 · stage-one: started')).toBe(true)
-    await $.turn.complete({ answer: '', reason: 'aborted', durationMs: 1, isAborted: true, turnId: agentId, agentId })
-    expect(world.statuses.at(-1)?.includes(' · codex stages ')).toBe(false)
-  } finally {
-    gate.resolve()
-    await pending
-  }
-  expect(world.statuses.some(status => status?.includes('late update'))).toBe(false)
-})
-
-test('status display failures preserve stage thinking and answers', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 86, resetsAt: RESET }]
-  world.stageStderr = ['crossfeed: progress ran pytest (exit 0)\n']
-  await start($)
-  await stageStart($, world)
-  world.failStatus = true
-  const { chunks, result } = await stageStep($, 'stage-agent')
-  expect(chunks[0]).toEqual({ kind: 'thinking', index: 0, text: 'Codex: ran pytest (exit 0)\n' })
-  expect(result.answer).toBe(`${STAGE_FILE}\n${STAGE_FOOTER}`)
-  expect(world.claudeSteps).toEqual([])
-})
-
-test('an auto stage failure after a heartbeat stays with the hook outside a short window', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 80, resetsAt: RESET }]
-  world.stageCode = 1
-  world.stageStdout = JSON.stringify({ ...STAGE_RESPONSE, status: 'failed', exit: 1 })
-  world.stageStderr = ['crossfeed: heartbeat\n']
-  await start($)
-  for (const [agentId, fields] of [['failed-text', {}], ['failed-schema', { schema: STAGE_SCHEMA }]] as const) {
-    await stageStart($, world, fields, agentId)
-    const { chunks, result } = await stageStep($, agentId)
-    expect(result.answer).toBe('crossfeed-stage-failed: stage-one: Codex job failed (exit 1)')
-    expect(chunks).toEqual([{ kind: 'thinking', index: 0, text: 'Waiting for the Codex job.\n' },
-      { kind: 'text', index: 1, text: result.answer }, { kind: 'stop', stopReason: 'end_turn', usage: null }])
-    expect((await stageStep($, agentId, 1)).result.answer).toBe(result.answer)
-    await completeTurn($, agentId, agentId)
-  }
-  await waitForBackground(() => world.records.flat().length === 2)
-  expect(world.records.flat().map(row => row.outcome)).toEqual(['stage-failed', 'stage-failed'])
-  expect(world.claudeSteps).toEqual([])
-})
-
-test('retried agents fail while the original dispatcher runs and retain its outcome', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 80, resetsAt: RESET }]
-  world.stageCode = 1
-  world.stageStdout = JSON.stringify({ ...STAGE_RESPONSE, status: 'failed', exit: 1 })
-  const gate = stageGate()
-  world.stageGates = [gate.promise]
-  await start($)
-  await stageStart($, world, {}, 'original-agent')
-  const prompt = world.spawns.at(-1)!.prompt
-  const original = stageStep($, 'original-agent')
-  const checkRetry = async (agentId: string) => {
-    await $.turn.start({ text: prompt, turnId: agentId, agentId })
-    const retry = await stageStep($, agentId)
-    expect(retry.result.answer).toBe('crossfeed-stage-failed: stage-one: the stage already ran under another agent')
-    expect(retry.result.toolUses).toEqual([])
-    await completeTurn($, agentId, agentId)
-  }
-  try {
-    await waitForBackground(() => world.stageLaunches.length === 1)
-    await checkRetry('retry-while-running')
-    expect(world.records.flat()).toEqual([])
-  } finally {
-    gate.resolve()
-    await original
-  }
-  expect((await original).result.answer).toBe('crossfeed-stage-failed: stage-one: Codex job failed (exit 1)')
-  await completeTurn($, 'original-agent', 'original-agent')
-  await checkRetry('retry-after-failure')
-  await waitForBackground(() => world.records.flat().length === 1)
-  expect(world.records.flat().map(row => row.outcome)).toEqual(['stage-failed'])
-  expect(world.stageLaunches.length).toBe(1)
-  expect(world.claudeSteps).toEqual([])
-})
-
-test('write stage argv and text reports separate edits from observed changes', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 86, resetsAt: RESET }]
-  await start($)
-  for (const [agent, schema, observed, display] of [
-    ['write-paths', undefined, ['other.txt'], 'Workspace changes during the run: other.txt'],
-    ['write-unavailable', undefined, 'unavailable', 'Workspace changes: unavailable'],
-    ['write-schema', STAGE_SCHEMA, ['other.txt'], ''],
-  ] as const) {
-    world.stageStdout = JSON.stringify({ ...STAGE_RESPONSE, codex_edited: ['检查.md'], observed, head_moved: false })
-    world.stageFile = schema ? '{"note":"done"}' : STAGE_FILE
-    await stageStart($, world, { kind: 'task', schema }, agent)
-    const { result } = await stageStep($, agent)
-    expect(world.stageChecks.at(-1)?.includes(' --write')).toBe(true)
-    expect(world.stageLaunches.at(-1)?.argv.includes('--write')).toBe(true)
-    if (schema) {
-      expect(result.answer).toBe('')
-      expect(result.toolUses[0]).toEqual(expect.objectContaining({ name: 'StructuredOutput', input: { note: 'done' } }))
-    } else {
-      expect(result.answer).toBe(`${STAGE_FILE}\nFull result: ${STAGE_PATH}\nCodex edits: 检查.md\n${display}`)
-    }
-  }
-})
-
-test('read-stage edits reach the text warning, schema toast and spawn rows', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 86, resetsAt: RESET }]
-  await start($)
-  world.stageStdout = JSON.stringify({ ...STAGE_RESPONSE, codex_edited: ['检查.md'] })
-  const warning = 'this read job edited 1 file(s): 检查.md'
-  await stageStart($, world, { kind: 'review' }, 'read-text')
-  expect(world.stageLaunches.length).toBe(0)
-  const text = await stageStep($, 'read-text')
-  expect(world.stageLaunches.at(-1)?.argv.includes('--write')).toBe(false)
-  expect(text.result.answer).toContain(warning)
-  expect(text.result.answer?.includes('Workspace changes')).toBe(false)
-  await completeTurn($, 'read-text', 'read-text')
-  world.stageFile = '{"note":"done"}'
-  await stageStart($, world, { ...EXPLICIT_STAGE, kind: 'research' }, 'read-schema')
-  const schema = await stageStep($, 'read-schema')
-  expect(world.stageLaunches.at(-1)?.argv.includes('--write')).toBe(false)
-  expect(schema.result.answer).toBe('')
-  expect(schema.result.toolUses[0]).toEqual(expect.objectContaining({ input: { note: 'done' } }))
-  expect(world.toasts.at(-1)).toContain('Stage stage-one: Warning: ' + warning)
-  await completeTurn($, 'read-schema', 'read-schema')
-  await waitForBackground(() => world.records.flat().length === 2)
-  expect(world.records.flat().map(row => [row.outcome, 'codex_edited' in row ? row.codex_edited : null]))
-    .toEqual([['stage-codex', 1], ['stage-codex', 1]])
-})
-
-test('text stages return a complete result line longer than 8 KiB', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 86, resetsAt: RESET }]
-  world.stageFile = '检查' + 'x'.repeat(9000) + 'end'
-  await start($)
-  await stageStart($, world)
-  const { result } = await stageStep($, 'stage-agent')
-  expect(result.answer).toBe(`${world.stageFile}\n\n${STAGE_FOOTER}`)
-})
-
-test('task stages fall back only after a silent not-started response while Claude is available', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 80, resetsAt: RESET }]
-  world.stageFile = '{"note":"done"}'
-  await start($)
-  for (const [agent, executor, status, heartbeat, fallback] of [
-    ['quota-auto', 'auto', 'not-started', false, true],
-    ['quota-explicit', 'codex', 'not-started', false, false],
-    ['quota-after-heartbeat', 'auto', 'not-started', true, false],
-    ['failed-write', 'auto', 'failed', false, false],
-  ] as const) {
-    world.stageCode = status === 'not-started' ? 75 : 1
-    world.stageStdout = JSON.stringify({ ...STAGE_RESPONSE, status, exit: world.stageCode })
-    world.stageStderr = heartbeat ? ['crossfeed: heartbeat\n'] : []
-    await stageStart($, world, { kind: 'task', executor, schema: STAGE_SCHEMA }, agent)
-    const { result } = await stageStep($, agent)
-    const reason = status === 'not-started' ? 'Codex job did not start' : 'Codex job failed (exit 1)'
-    expect(result.answer).toBe(fallback ? 'Claude answer' : 'crossfeed-stage-failed: stage-one: ' + reason)
-    expect(result.toolUses).toEqual([])
-    await completeTurn($, agent, agent)
-  }
-  world.stageCode = 0
-  world.stageStdout = JSON.stringify({ ...STAGE_RESPONSE, observed: [], head_moved: false })
-  await stageStart($, world, { kind: 'task', schema: STAGE_SCHEMA }, 'rejected-output')
-  expect((await stageStep($, 'rejected-output')).result.stopReason).toBe('tool_use')
-  expect((await stageStep($, 'rejected-output', 1)).result.answer)
-    .toBe('crossfeed-stage-failed: stage-one: StructuredOutput was rejected')
-  await completeTurn($, 'rejected-output', 'rejected-output')
-  await waitForBackground(() => world.records.flat().length === 5)
-  expect(world.records.flat().map(row => row.outcome)).toEqual(['stage-fallback', ...Array(4).fill('stage-failed')])
-  expect(world.claudeSteps).toEqual([0])
-})
-
-test('a fifth stage starts its dispatcher at once while four are running; the slot wait is the dispatcher\'s', async ($, on) => {
-  const world = setup(on)
-  world.usage = [{ kind: 'five_hour', percentUsed: 86, resetsAt: RESET }]
-  await start($)
-  const gate = stageGate()
-  const agents = ['one', 'two', 'three', 'four', 'five']
-  world.stageGates = agents.slice(0, 4).map(() => gate.promise)
-  for (const agent of agents) await stageStart($, world, {}, agent)
-  const steps = agents.map(agent => stageStep($, agent))
-  try {
-    await waitForBackground(() => world.stageLaunches.length === 5)
-    expect(world.stageLaunches.map(({ argv }) => argv.slice(9, 11))).toEqual(agents.map(() => ['--slots', '8']))
-    expect(world.claudeSteps).toEqual([])
-  } finally {
-    gate.resolve()
-    await Promise.all(steps)
-  }
 })

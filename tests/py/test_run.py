@@ -1,7 +1,6 @@
 import datetime
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
-import fcntl
 import io
 import json
 import os
@@ -550,66 +549,6 @@ class RunTests(CrossfeedCase):
                         dispatcher.kill()
                     dispatcher.communicate()
 
-    def test_slots_wait_before_quota_and_release_on_exit_or_sigkill(self):
-        brief = self.root / "brief.md"
-        brief.write_text("Review this.\n")
-        command = [sys.executable, "-I", str(CROSSFEED), "run", "--json", "--slots", "1",
-                   "--dir", str(self.root), "--brief-file", str(brief)]
-        for killed in (False, True):
-            with self.subTest(killed=killed), contextlib.ExitStack() as processes:
-                release, ready, probe = (self.root / "{}-{}".format(killed, name)
-                                         for name in ("release", "ready", "quota-pid"))
-                jobs = self.home / "jobs"
-                before = set(jobs.glob("*/result.md"))
-                holder = processes.enter_context(subprocess.Popen(
-                    command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    env=dict(self.env, FAKE_CODEX="hold", FAKE_CODEX_RELEASE=str(release), FAKE_CODEX_READY=str(ready))))
-                waiter = None
-                held_result = None
-                try:
-                    deadline = time.monotonic() + 8
-                    while not ready.exists() and holder.poll() is None and time.monotonic() < deadline:
-                        time.sleep(0.01)
-                    self.assertTrue(ready.exists(), "first dispatcher never started Codex")
-                    held_result, = set(jobs.glob("*/result.md")) - before
-                    slots = self.home / "slots"
-                    self.assertEqual(stat.S_IMODE(slots.stat().st_mode), 0o700)
-                    self.assertEqual(stat.S_IMODE((slots / "slot-1").stat().st_mode), 0o600)
-                    waiter = processes.enter_context(subprocess.Popen(
-                        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                        env=dict(self.env, FAKE_CODEX_APPSERVER_PIDFILE=str(probe))))
-                    with self.assertRaises(subprocess.TimeoutExpired):
-                        waiter.wait(timeout=0.4)
-                    self.assertFalse(probe.exists(), "waiter checked quota before taking a slot")
-                    if killed:
-                        holder.kill()
-                    else:
-                        release.touch()
-                    out, err = holder.communicate(timeout=8)
-                    self.assertEqual(holder.returncode, -signal.SIGKILL if killed else 0, (out, err))
-                    out, err = waiter.communicate(timeout=8)
-                    self.assertEqual(waiter.returncode, 0, (out, err))
-                    self.assertEqual(json.loads(out)["status"], "done")
-                    self.assertTrue(probe.exists())
-                finally:
-                    release.touch()
-                    if killed and held_result is not None:
-                        deadline = time.monotonic() + 2
-                        while held_result.stat().st_size == 0 and time.monotonic() < deadline:
-                            time.sleep(0.01)
-                    for process in (holder, waiter):
-                        if process is not None and process.poll() is None:
-                            process.kill()
-
-    def test_slots_requires_a_positive_integer(self):
-        for value in ("0", "-1", "1.5"):
-            with self.subTest(value=value):
-                result = self.run_job(["--slots", value])
-                self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
-                self.assertIn(b"--slots", result.stderr)
-        self.assertFalse((self.home / "slots").exists())
-        self.assertEqual(self.records(), [])
-
     def test_json_preamble_follows_the_briefs_format(self):
         brief = "格式\r\nReturn one JSON object.\n".encode()
         preamble = ("The given directory is your workspace: make any changes only inside it. You may read "
@@ -623,82 +562,12 @@ class RunTests(CrossfeedCase):
                         else b" Do not change any project file. You may write temporary files.")
                 self.assertEqual((self.job_dir() / "result.md").read_bytes(), preamble + role + b"\n\n" + brief)
 
-    def test_progress_reports_completed_items_only_with_heartbeat(self):
-        prefix = "crossfeed: progress "
-        expected = ["ran printf ok pwd (exit 3)", "searched 查找 example", "changed a.txt, 检查.txt",
-                    "called local.lookup", "searched " + "界" * 191]
-        for flags in ([], ["--heartbeat", "1"]):
-            with self.subTest(flags=flags):
-                result = self.run_job(["--json", *flags], mode="progress")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(len(result.stdout.splitlines()), 1)
-                self.assertEqual(json.loads(result.stdout)["status"], "done")
-                self.assertEqual([line.removeprefix(prefix) for line in result.stderr.decode().splitlines()
-                                  if line.startswith(prefix)], expected if flags else [])
-
-    def test_json_answer_cannot_impersonate_progress(self):
-        answer = b"crossfeed: progress changed example.py\n"
-        result = self.run_job(["--json", "--heartbeat", "1"], brief=answer, mode="echo")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(answer.decode(), json.loads(result.stdout)["result"])
-        self.assertNotIn(b"crossfeed: progress", result.stderr)
-        self.assertTrue(all(line == b"crossfeed: heartbeat" for line in result.stderr.splitlines()))
-
     def test_json_failed_file_change_is_not_reported_as_an_edit(self):
-        result = self.run_job(["--json", "--heartbeat", "1"], mode="failed-patch")
+        result = self.run_job(["--json"], mode="failed-patch")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["codex_edited"], [])
         self.assertEqual(self.records()[-1]["codex_edited"], [])
         self.assertNotIn(b"never-created", result.stderr)
-
-    def test_heartbeat_keeps_slow_json_stdout_to_one_object(self):
-        for flags in ([], ["--heartbeat", "1"]):
-            with self.subTest(flags=flags):
-                result = self.run_job(["--json", *flags], mode="slow")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(len(result.stdout.splitlines()), 1)
-                self.assertEqual(json.loads(result.stdout)["status"], "done")
-                self.assertEqual(b"crossfeed: heartbeat" in result.stderr.splitlines(), bool(flags))
-
-    def test_heartbeat_continues_while_waiting_for_slot(self):
-        brief, probe = self.root / "brief.md", self.root / "quota-pid"
-        brief.write_text("Review this.\n")
-        slots = self.home / "slots"
-        slots.mkdir(mode=0o700)
-        with (slots / "slot-1").open("ab") as slot:
-            fcntl.flock(slot, fcntl.LOCK_EX)
-            with subprocess.Popen(
-                [sys.executable, "-I", str(CROSSFEED), "run", "--json", "--slots", "1", "--heartbeat", "1",
-                 "--dir", str(self.root), "--brief-file", str(brief)],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                env=dict(self.env, FAKE_CODEX_APPSERVER_PIDFILE=str(probe)),
-            ) as dispatcher:
-                try:
-                    self.assertTrue(select([dispatcher.stderr], [], [], 6)[0], "no heartbeat while the slot was held")
-                    self.assertEqual(dispatcher.stderr.readline(), b"crossfeed: heartbeat\n")
-                    self.assertFalse(probe.exists(), "dispatcher checked quota while the slot was held")
-                    fcntl.flock(slot, fcntl.LOCK_UN)
-                    stdout, stderr = dispatcher.communicate(timeout=8)
-                    self.assertEqual(dispatcher.returncode, 0, (stdout, stderr))
-                    self.assertEqual(json.loads(stdout)["status"], "done")
-                finally:
-                    if dispatcher.poll() is None:
-                        dispatcher.kill()
-
-    def test_heartbeat_requires_json_and_a_positive_integer(self):
-        for flags, reason in ((["--heartbeat", "1"], b"requires --json"),
-                              (["--json", "--heartbeat", "0"], b"must be at least 1"),
-                              (["--json", "--heartbeat", "1.5"], b"invalid int value")):
-            with self.subTest(flags=flags):
-                result = self.run_job(flags)
-                self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
-                if flags == ["--json", "--heartbeat", "0"]:
-                    self.assertIn(reason.decode(), json.loads(result.stdout)["error"])
-                    self.assertEqual(result.stderr, b"")
-                else:
-                    self.assertIn(reason, result.stderr)
-                self.assertNotIn(b"crossfeed: heartbeat", result.stderr)
-        self.assertEqual(self.records(), [])
 
     def test_json_done_preserves_unicode_and_caps_result(self):
         for mode in ("unicode-result", "big", "boundary"):
@@ -902,32 +771,26 @@ class EventTests(CrossfeedCase):
         self.assertEqual(crossfeed.cap_text("naïve\nlast", max_lines=1), ("naïve\n", True))
         self.assertEqual(crossfeed.cap_text("abc", max_bytes=3), ("abc", False))
 
-    def test_parse_events_keeps_last_message_and_sums_usage(self):
+    def test_follow_events_consumes_complete_lines_once_then_drains_the_tail(self):
         crossfeed = load_crossfeed()
-        events = [
-            {"type": "thread.started", "thread_id": "thread-1"},
-            {"type": "item.completed", "item": {"type": "agent_message", "text": "first"}},
-            {"type": "item.completed", "item": {"type": "agent_message", "text": "检查 naïve"}},
-            {"type": "turn.completed", "usage": {"input_tokens": 10, "cached_input_tokens": 3,
-             "cache_write_input_tokens": 99, "output_tokens": 4, "reasoning_output_tokens": 2}},
-            {"type": "turn.completed", "usage": {"input_tokens": 2, "output_tokens": 1}},
-            {"type": "error", "message": "boom"},
-            {"type": "turn.failed", "error": {"message": "Not logged in"}},
-        ]
-        parsed = crossfeed.parse_events([json.dumps(event) for event in events])
-        self.assertEqual(parsed, {"thread": "thread-1", "tokens": {
-            "input": 12, "cached": 3, "output": 5, "reasoning": 2,
-        }, "last_message": "检查 naïve", "errors": ["boom", "Not logged in"]})
-
-    def test_parse_events_ignores_unknown_and_malformed_shapes(self):
-        crossfeed = load_crossfeed()
-        lines = ["", "bad\r\n", "null", "[]", '"text"', '{"type":"future"}',
-                 '{"type":"item.completed","item":null}', '{"type":"turn.failed","error":[]}',
-                 '{"type":"turn.completed","usage":{"input_tokens":"bad"}}']
-        self.assertEqual(crossfeed.parse_events(lines), {
-            "thread": None, "tokens": {"input": 0, "cached": 0, "output": 0, "reasoning": 0},
-            "last_message": "", "errors": [],
-        })
+        path = self.root / "events.jsonl"
+        usage = {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 3}}
+        first = json.dumps(usage).encode()
+        tail = '{"type":"error","message":"检查"}'.encode()
+        path.write_bytes(first + b"\r\nnot json\n" + first[:10])
+        record = {"tokens": dict.fromkeys(("input", "cached", "output", "reasoning"), 0)}
+        errors, edited = [], set()
+        with path.open("rb") as reader:
+            crossfeed._follow_events(reader, edited, errors, record)
+            self.assertEqual(record["tokens"]["input"], 10)
+            with path.open("ab") as writer:
+                writer.write(first[10:] + b"\n" + tail)
+            crossfeed._follow_events(reader, edited, errors, record)
+            self.assertEqual(errors, [])
+            crossfeed._follow_events(reader, edited, errors, record, final=True)
+            crossfeed._follow_events(reader, edited, errors, record, final=True)
+        self.assertEqual(record["tokens"], {"input": 20, "cached": 0, "output": 6, "reasoning": 0})
+        self.assertEqual(errors, ["检查"])
 
     def test_usage_limit_accepts_both_apostrophes(self):
         crossfeed = load_crossfeed()

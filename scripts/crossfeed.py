@@ -4,7 +4,6 @@
 import argparse
 import contextlib
 import datetime
-import errno
 import fcntl
 from functools import partial
 import hashlib
@@ -23,7 +22,6 @@ import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -34,7 +32,7 @@ PREAMBLE_RULES = (
     "the files and directories the brief names, wherever they are. "
     "Never push, commit or post to any service. Print no secrets."
 )
-PREAMBLE_STAGE = PREAMBLE_RULES + " Answer in the form the brief asks for."
+PREAMBLE_JSON = PREAMBLE_RULES + " Answer in the form the brief asks for."
 PREAMBLE_FORMAT = (
     " Answer in at most 40 lines with the conclusion, the evidence "
     "(file and line, or command output), and what is not done."
@@ -43,7 +41,7 @@ READ_ROLE = " Do not change any project file. You may write temporary files."
 WRITE_ROLE = " Change files only inside that directory and run the check the brief states."
 PREAMBLE_READ = PREAMBLE_RULES + PREAMBLE_FORMAT + READ_ROLE
 PREAMBLE_WRITE = PREAMBLE_RULES + PREAMBLE_FORMAT + WRITE_ROLE
-_STAGE_STDERR_LOCK = threading.Lock()
+VERSION = "0.5.2"
 
 
 # Returned by _execute_job in place of an exit status when codex was not found.
@@ -353,55 +351,6 @@ def _private_open(path, mode, **kwargs):
     return open(path, mode, opener=opener, **kwargs)
 
 
-@contextlib.contextmanager
-def _run_slot(count):
-    directory = home() / "slots"
-    directory.mkdir(mode=0o700, exist_ok=True)
-    while True:
-        for number in range(1, count + 1):
-            with _private_open(directory / "slot-{}".format(number), "ab") as slot:
-                try:
-                    fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError as error:
-                    if error.errno not in (errno.EACCES, errno.EAGAIN):
-                        raise
-                else:
-                    # The open descriptor owns the lock, including across quota preflight.
-                    yield
-                    return
-        time.sleep(0.1)
-
-
-@contextlib.contextmanager
-def _run_heartbeat(seconds):
-    if seconds is None:
-        yield
-        return
-    stopped = threading.Event()
-
-    def emit():
-        while not stopped.wait(seconds):
-            if not _stage_stderr("crossfeed: heartbeat"):
-                return
-
-    worker = threading.Thread(target=emit, daemon=True)
-    worker.start()
-    try:
-        yield
-    finally:
-        stopped.set()
-        worker.join()
-
-
-def _stage_stderr(line):
-    try:
-        with _STAGE_STDERR_LOCK:
-            os.write(sys.stderr.fileno(), (line + "\n").encode("utf-8", errors="replace"))
-        return True
-    except OSError:
-        return False
-
-
 def append_ledger(record: dict) -> None:
     with _private_open(home() / "ledger.jsonl", "a", encoding="utf-8") as ledger:
         fcntl.flock(ledger, fcntl.LOCK_EX)
@@ -546,7 +495,7 @@ def _app_server_quota(codex_bin, timeout_s):
                 messages = _rpc_messages(child.stdout, selector, deadline)
                 _send_rpc(child.stdin, {
                     "id": 1, "method": "initialize",
-                    "params": {"clientInfo": {"name": "crossfeed", "version": "0.5.2"}},
+                    "params": {"clientInfo": {"name": "crossfeed", "version": VERSION}},
                 })
                 _rpc_result(messages, 1)
                 _send_rpc(child.stdin, {"method": "initialized", "params": {}})
@@ -666,35 +615,30 @@ def cap_text(text: str, max_lines: int = 60, max_bytes: int = 8192) -> tuple:
     return capped, len(capped) != len(text)
 
 
-def parse_events(lines) -> dict:
-    parsed = {"thread": None, "tokens": {"input": 0, "cached": 0, "output": 0, "reasoning": 0},
-              "last_message": "", "errors": []}
-    token_fields = {"input": "input_tokens", "cached": "cached_input_tokens",
-                    "output": "output_tokens", "reasoning": "reasoning_output_tokens"}
-    for line in lines:
-        try:
-            event = json.loads(line)
-        except (ValueError, UnicodeError):
-            continue
-        if not isinstance(event, dict):
-            continue
-        kind = event.get("type")
-        if kind == "thread.started" and isinstance(event.get("thread_id"), str):
-            parsed["thread"] = event["thread_id"]
-        elif kind == "item.completed":
-            item = event.get("item")
-            if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
-                parsed["last_message"] = item["text"]
-        elif kind == "turn.completed" and isinstance(event.get("usage"), dict):
-            for name, field in token_fields.items():
-                value = event["usage"].get(field)
-                if type(value) is int and value >= 0:
-                    parsed["tokens"][name] += value
-        elif kind in ("error", "turn.failed"):
-            error = event if kind == "error" else event.get("error")
-            if isinstance(error, dict) and isinstance(error.get("message"), str):
-                parsed["errors"].append(error["message"])
-    return parsed
+def _event(line):
+    try:
+        event = json.loads(line)
+    except (ValueError, UnicodeError):
+        return {}
+    return event if isinstance(event, dict) else {}
+
+
+def _account_event(event, record, errors, edited):
+    kind = event.get("type")
+    if kind == "thread.started" and _record_text(event.get("thread_id")):
+        record["codex_thread"] = event["thread_id"]
+    elif kind == "item.completed":
+        edited.update(_file_change_paths(event.get("item")))
+    elif kind == "turn.completed" and isinstance(event.get("usage"), dict):
+        for name, field in (("input", "input_tokens"), ("cached", "cached_input_tokens"),
+                            ("output", "output_tokens"), ("reasoning", "reasoning_output_tokens")):
+            value = event["usage"].get(field)
+            if type(value) is int and value >= 0:
+                record["tokens"][name] += value
+    elif kind in ("error", "turn.failed"):
+        error = event if kind == "error" else event.get("error")
+        if isinstance(error, dict) and isinstance(error.get("message"), str):
+            errors.append(error["message"])
 
 
 def is_usage_limit(errors: list) -> bool:
@@ -792,49 +736,13 @@ def _edited_paths(directory, edited):
     return sorted(shown)
 
 
-def _item_progress(item):
-    if not isinstance(item, dict):
-        return None
-    kind = item.get("type")
-    if kind == "command_execution":
-        command, code = item.get("command"), item.get("exit_code")
-        if isinstance(command, str) and command.strip() and type(code) is int:
-            return "ran {} (exit {})".format(command, code)
-    elif kind == "web_search":
-        query = item.get("query")
-        if isinstance(query, str) and query.strip():
-            return "searched " + query
-    elif kind == "file_change":
-        paths = _file_change_paths(item)
-        if paths:
-            return "changed " + ", ".join(paths)
-    elif kind == "mcp_tool_call":
-        server, tool = item.get("server"), item.get("tool")
-        if all(isinstance(part, str) and part.strip() for part in (server, tool)):
-            return "called {}.{}".format(server, tool)
-    return None
-
-
-def _follow_events(events, edited, progress, record, final=False):
+def _follow_events(events, edited, errors, record, final=False):
     end = os.fstat(events.fileno()).st_size
     while events.tell() < end and (line := events.readline(end - events.tell())):
         if not final and not line.endswith(b"\n"):
             events.seek(-len(line), os.SEEK_CUR)
             return
-        try:
-            event = json.loads(line)
-        except (ValueError, UnicodeError):
-            continue
-        if not isinstance(event, dict):
-            continue
-        if event.get("type") == "thread.started" and _record_text(event.get("thread_id")):
-            record["codex_thread"] = event["thread_id"]
-        elif event.get("type") == "item.completed":
-            item = event.get("item")
-            edited.update(_file_change_paths(item))
-            text = _item_progress(item) if progress else None
-            if text:
-                _stage_stderr("crossfeed: progress " + " ".join(text.splitlines())[:200])
+        _account_event(_event(line), record, errors, edited)
 
 
 def _thread_from_events(path, limit=65536):
@@ -854,13 +762,12 @@ def _thread_from_events(path, limit=65536):
     return None
 
 
-def _execute_job(args, job_dir, brief, resume_thread, interrupted, finish_interrupted, edited, record, launch):
+def _execute_job(args, job_dir, brief, resume_thread, interrupted, finish_interrupted, edited, messages, record, launch):
     events_path = job_dir / "events.jsonl"
     with contextlib.ExitStack() as files:
         events = files.enter_context(_private_open(events_path, "wb"))
         errors = files.enter_context(_private_open(job_dir / "stderr.log", "wb"))
         reader = files.enter_context(events_path.open("rb"))
-        progress = args.heartbeat is not None
         with _private_open(job_dir / "result.md", "wb"):
             pass
         # Resolved apart from the launch: Popen also raises FileNotFoundError for
@@ -869,10 +776,10 @@ def _execute_job(args, job_dir, brief, resume_thread, interrupted, finish_interr
             codex_bin = resolve_codex()
         except FileNotFoundError as error:
             errors.write((" ".join(str(error).splitlines()) + "\n").encode("utf-8"))
-            return CODEX_NOT_FOUND, False, False
+            return CODEX_NOT_FOUND, False
         env = _codex_environment(codex_bin)
         if interrupted.requested:
-            return 130, False, False
+            return 130, False
         command = _codex_command(args, job_dir, resume_thread, codex_bin)
         try:
             child = subprocess.Popen(command, cwd=args.dir, stdin=subprocess.PIPE,
@@ -880,7 +787,7 @@ def _execute_job(args, job_dir, brief, resume_thread, interrupted, finish_interr
                                      env=env)
         except OSError as error:
             errors.write(("could not start codex: {}\n".format(error)).encode("utf-8"))
-            return 1, False, False
+            return 1, False
         launch["started"] = True
         try:
             try:
@@ -891,31 +798,31 @@ def _execute_job(args, job_dir, brief, resume_thread, interrupted, finish_interr
                     if remaining <= 0:
                         with interrupted.check(args.json):
                             _stop_process_group(child)
-                            _follow_events(reader, edited, progress, record, final=True)
-                        return 124, True, True
+                            _follow_events(reader, edited, messages, record, final=True)
+                        return 124, True
                     try:
                         child.communicate(input=pending, timeout=min(0.1, remaining))
                         if not interrupted.requested:
                             with interrupted.check(args.json):
-                                _follow_events(reader, edited, progress, record, final=True)
-                            return child.returncode, False, True
+                                _follow_events(reader, edited, messages, record, final=True)
+                            return child.returncode, False
                     except subprocess.TimeoutExpired:
                         # communicate retains any unwritten input across retries.
                         pending = None
                         with interrupted.check(args.json):
-                            _follow_events(reader, edited, progress, record)
+                            _follow_events(reader, edited, messages, record)
             except _JobInterrupted:
                 pass
             try:
-                # The host can kill a JSON stage dispatcher within seconds of its signal.
+                # The host can kill a JSON dispatcher within seconds of its signal.
                 if finish_interrupted is not None:
-                    _follow_events(reader, edited, False, record)
+                    _follow_events(reader, edited, messages, record)
                     finish_interrupted()
             finally:
                 _stop_process_group(child, grace=0.25 if args.json else 5)
             if not args.json:
-                _follow_events(reader, edited, False, record, final=True)
-            return 130, False, True
+                _follow_events(reader, edited, messages, record, final=True)
+            return 130, False
         finally:
             child.stdin.close()
 
@@ -1153,13 +1060,6 @@ def _output_schema_path(value):
 
 def _prepare_run(args):
     thread = None
-    if args.slots is not None and args.slots < 1:
-        raise ValueError("--slots must be at least 1")
-    if args.heartbeat is not None:
-        if not args.json:
-            raise ValueError("--heartbeat requires --json")
-        if args.heartbeat < 1:
-            raise ValueError("--heartbeat must be at least 1")
     if not _finite_number(args.codex_stop) or not 0 < args.codex_stop <= 100:
         raise ValueError("--codex-stop must be a finite percent greater than 0 and at most 100")
     if args.cause is not None and re.fullmatch(r"[A-Za-z0-9-]{1,32}", args.cause) is None:
@@ -1183,7 +1083,10 @@ def _prepare_run(args):
         if not thread and prior.get("status") == "interrupted" and re.fullmatch(r"\d{8}-\d{6}-[a-f0-9]{4}", args.resume):
             try:
                 with (home() / "jobs" / args.resume / "events.jsonl").open("rb") as events:
-                    thread = parse_events(events)["thread"]
+                    for line in events:
+                        event = _event(line)
+                        if event.get("type") == "thread.started" and _record_text(event.get("thread_id")):
+                            thread = event["thread_id"]
             except OSError:
                 pass
         if not isinstance(thread, str) or not thread:
@@ -1283,6 +1186,7 @@ def _run_allocated_job(args, job_dir, now, brief, role, resume_thread, interrupt
         "codex_thread": resume_thread, "resume_of": args.resume,
     }
     errors = []
+    messages = []
     error_events = 0
     result = ""
     change_list = {"codex_edited": []}
@@ -1317,21 +1221,17 @@ def _run_allocated_job(args, job_dir, now, brief, role, resume_thread, interrupt
             if args.write and not args.worktree:
                 before, snapshot_error = _snapshot_or_unavailable(args.dir)
                 unavailable_reason = snapshot_error or unavailable_reason
-        preamble = PREAMBLE_STAGE if args.json else PREAMBLE_WRITE if args.write else PREAMBLE_READ
+        preamble = PREAMBLE_JSON if args.json else PREAMBLE_WRITE if args.write else PREAMBLE_READ
         if args.json:
             preamble += WRITE_ROLE if args.write else READ_ROLE
         prompt = b"\n\n".join((preamble.encode("utf-8"), brief) if role is None
                              else (preamble.encode("utf-8"), role, brief))
-        code, timed_out, _ = _execute_job(args, job_dir, prompt, resume_thread,
-                                         interrupted, finish_interrupted if args.json else None, edited, record, launch)
+        code, timed_out = _execute_job(args, job_dir, prompt, resume_thread,
+                                         interrupted, finish_interrupted if args.json else None, edited, messages, record, launch)
         with interrupted.check(args.json):
-            with (job_dir / "events.jsonl").open("rb") as events:
-                parsed = parse_events(events)
-            error_events = len(parsed["errors"])
-            record["tokens"] = parsed["tokens"]
-            record["codex_thread"] = parsed["thread"] or record["codex_thread"]
+            error_events = len(messages)
             stderr = (job_dir / "stderr.log").read_text(encoding="utf-8", errors="replace")
-            errors = [line for message in parsed["errors"] for line in message.splitlines()] + stderr.splitlines()
+            errors = [line for message in messages for line in message.splitlines()] + stderr.splitlines()
             result_path = job_dir / "result.md"
             result = result_path.read_text(encoding="utf-8", errors="replace") if result_path.exists() else ""
             if before is not None and launch["started"]:
@@ -1454,25 +1354,23 @@ def _run(args) -> int:
             args.output_schema = _output_schema_path(args.output_schema)
     except ValueError as error:
         return not_started(2, str(error))
-    with _run_heartbeat(args.heartbeat):
-        job_dir = None
-        # Set at the process-creation boundary: any failure before it, here or in
-        # the job's own setup and bookkeeping, is a non-start.
-        launch = {"started": False}
-        try:
-            with _run_slot(args.slots) if args.slots is not None else contextlib.nullcontext():
-                quota = read_quota()
-                now = datetime.datetime.now(datetime.timezone.utc)
-                refusal = _launch_stopped(args, quota, now.timestamp())
-                if refusal is not None:
-                    return not_started(75, refusal)
-                with _job_interrupts() as interrupted:
-                    job_dir = _create_job_dir(now)
-                    return _run_allocated_job(args, job_dir, now, brief, role, resume_thread, interrupted, launch)
-        except OSError as error:
-            if args.json and job_dir is not None and launch["started"]:
-                return _print_run_json("failed", 1, job_dir, error=str(error))
-            return not_started(1, str(error))
+    job_dir = None
+    # Set at the process-creation boundary: any failure before it, here or in
+    # the job's own setup and bookkeeping, is a non-start.
+    launch = {"started": False}
+    try:
+        quota = read_quota()
+        now = datetime.datetime.now(datetime.timezone.utc)
+        refusal = _launch_stopped(args, quota, now.timestamp())
+        if refusal is not None:
+            return not_started(75, refusal)
+        with _job_interrupts() as interrupted:
+            job_dir = _create_job_dir(now)
+            return _run_allocated_job(args, job_dir, now, brief, role, resume_thread, interrupted, launch)
+    except OSError as error:
+        if args.json and job_dir is not None and launch["started"]:
+            return _print_run_json("failed", 1, job_dir, error=str(error))
+        return not_started(1, str(error))
 
 
 def _stash(args) -> int:
@@ -1503,27 +1401,7 @@ def _reject_json_constant(constant):
     raise ValueError("invalid JSON constant: {}".format(constant))
 
 
-def _read_record_input(name):
-    payload = sys.stdin.buffer.read(16385)
-    if len(payload) > 16384:
-        raise ValueError("{} input exceeds 16384 bytes".format(name))
-    try:
-        data = json.loads(payload.decode("utf-8-sig"), parse_constant=_reject_json_constant)
-        # Reject unpaired surrogates and numbers like 1e400 before opening the ledger.
-        json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    except UnicodeDecodeError as error:
-        raise ValueError("{} input must be UTF-8".format(name)) from error
-    except UnicodeEncodeError as error:
-        raise ValueError("{} text must be encodable as UTF-8".format(name)) from error
-    except RecursionError as error:
-        raise ValueError("{} input is nested too deeply".format(name)) from error
-    if not isinstance(data, dict):
-        raise ValueError("{} input must be a JSON object".format(name))
-    return data
-
-
-def _decision(args) -> int:
-    data = _read_record_input("decision")
+def _decision_record(data):
     for field in ("eligible", "handed_off"):
         if not isinstance(data.get(field), bool):
             raise ValueError("decision field {} must be a boolean".format(field))
@@ -1543,15 +1421,13 @@ def _decision(args) -> int:
         data["codex_surplus"] = round(surplus, 1)
     record = {"type": "decision"}
     record.update((key, value) for key, value in data.items() if key not in ("type", "v", "ts"))
-    append_ledger(record)
-    return 0
+    return record
 
 
 NUDGE_KINDS = ("balance-on", "balance-off", "stretch")
 
 
-def _nudge(args) -> int:
-    data = _read_record_input("nudge")
+def _nudge_record(data):
     if data.get("kind") not in NUDGE_KINDS:
         raise ValueError("nudge kind must be balance-on, balance-off or stretch")
     reasons = data.get("reasons")
@@ -1559,16 +1435,13 @@ def _nudge(args) -> int:
         raise ValueError("nudge reasons must be a list of strings")
     if "calls" not in data or (data["calls"] is not None and type(data["calls"]) is not int):
         raise ValueError("nudge calls must be an integer or null")
-    append_ledger({"type": "nudge", "session": data.get("session"), "kind": data["kind"],
-                   "reasons": reasons, "calls": data["calls"]})
-    return 0
+    return {"type": "nudge", "session": data.get("session"), "kind": data["kind"],
+            "reasons": reasons, "calls": data["calls"]}
 
 
 SPAWN_ORIGINS = ("workflow", "fork", "teammate", "resume", "agent-tool", "other")
-SPAWN_OUTCOMES = ("started", "refused", "unconfirmed", "stage-codex", "stage-fallback", "stage-failed")
+SPAWN_OUTCOMES = ("started", "refused", "unconfirmed")
 BREAKER_OUTCOMES = ("stopped", "denied", "error")
-WAKE_TRIGGERS = ("pace", "breaker")
-WAKE_OUTCOMES = ("prompt", "notice")
 
 
 def _record_text(value, allow_empty=False):
@@ -1581,6 +1454,14 @@ def _record_text(value, allow_empty=False):
     return True
 
 
+def _valid_spawn_fields(data):
+    run_id, index, model = data.get("run_id"), data.get("agent_index"), data.get("model")
+    return (data.get("origin") in SPAWN_ORIGINS
+            and (run_id is None or _record_text(run_id, allow_empty=True))
+            and (index is None or (type(index) is int and index >= 1))
+            and (model is None or _record_text(model, allow_empty=True)))
+
+
 def _background_record(data):
     """Validate and project rows onto the fields written by the plugin."""
     if not isinstance(data, dict):
@@ -1590,19 +1471,10 @@ def _background_record(data):
         return None
     row = {"type": kind, "session": session}
     if kind == "spawn":
-        origin, outcome = data.get("origin"), data.get("outcome")
-        run_id, index, model = data.get("run_id"), data.get("agent_index"), data.get("model")
-        if (origin not in SPAWN_ORIGINS or outcome not in SPAWN_OUTCOMES
-                or (run_id is not None and not _record_text(run_id, allow_empty=True))
-                or (index is not None and (type(index) is not int or index < 1))
-                or (model is not None and not _record_text(model, allow_empty=True))):
+        if data.get("outcome") not in SPAWN_OUTCOMES or not _valid_spawn_fields(data):
             return None
-        if "codex_edited" in data:
-            count = data["codex_edited"]
-            if type(count) is not int or count < 0:
-                return None
-            row["codex_edited"] = count
-        return dict(row, origin=origin, outcome=outcome, run_id=run_id, agent_index=index, model=model)
+        return dict(row, origin=data["origin"], outcome=data["outcome"], run_id=data.get("run_id"),
+                    agent_index=data.get("agent_index"), model=data.get("model"))
     if kind == "breaker":
         task_id, run_id = data.get("task_id"), data.get("run_id")
         outcome, reason = data.get("outcome"), data.get("reason")
@@ -1611,20 +1483,29 @@ def _background_record(data):
                 or (reason is not None and not _record_text(reason))):
             return None
         return dict(row, task_id=task_id, run_id=run_id, outcome=outcome, reason=reason)
-    if kind == "wake":
-        trigger, outcome = data.get("trigger"), data.get("outcome")
-        if trigger in WAKE_TRIGGERS and outcome in WAKE_OUTCOMES:
-            return dict(row, trigger=trigger, outcome=outcome)
     return None
+
+
+# The hook adds this compact member to the previously untyped 16 KiB payload.
+TYPED_RECORD_BYTE_LIMITS = {kind: 16384 + len('"type":"{}",'.format(kind)) for kind in ("decision", "nudge")}
 
 
 def _record(args) -> int:
     rows = []
     skipped = 0
     for number, line in enumerate(sys.stdin.buffer):
+        encoding = "utf-8-sig" if number == 0 else "utf-8"
         try:
-            row = _background_record(json.loads(line.decode("utf-8-sig" if number == 0 else "utf-8"),
-                                                parse_constant=_reject_json_constant))
+            data = json.loads(line.decode(encoding), parse_constant=_reject_json_constant)
+            kind = data.get("type") if isinstance(data, dict) else None
+            if kind in ("decision", "nudge"):
+                if len(line.removesuffix(b"\r\n").removesuffix(b"\n")) > TYPED_RECORD_BYTE_LIMITS[kind]:
+                    skipped += 1
+                    continue
+                json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                row = _decision_record(data) if kind == "decision" else _nudge_record(data)
+            else:
+                row = _background_record(data)
         except (ValueError, RecursionError):
             row = None
         if row is None:
@@ -1752,8 +1633,6 @@ def _receipt(args) -> int:
 
 
 def _lockout(args) -> int:
-    if args.bucket is not None and not args.bucket.strip():
-        raise ValueError("--bucket must not be empty")
     if args.last:
         reset_at = next((record["reset_at"] for record in reversed(read_ledger())
                          if isinstance(record, dict) and record.get("type") == "lockout"
@@ -1768,24 +1647,12 @@ def _lockout(args) -> int:
         fcntl.flock(ledger, fcntl.LOCK_EX)
         if args.reset_at != "unknown" and any(
             isinstance(record, dict) and record.get("type") == "lockout"
-            and (("bucket" not in record) if args.bucket is None else record.get("bucket") == args.bucket)
+            and "bucket" not in record
             and record.get("reset_at") == args.reset_at for record in read_ledger()
         ):
             return 0
         record = {"type": "lockout", "reset_at": args.reset_at, "session": args.session}
-        if args.bucket is not None:
-            record["bucket"] = args.bucket
         _write_ledger(ledger, record)
-    return 0
-
-
-def _downgrade(args) -> int:
-    if not _finite_number(args.percent) or not 0 <= args.percent <= 1000:
-        raise ValueError("--percent must be a finite number in [0, 1000]")
-    if not all(value.strip() for value in (args.from_model, args.to_model, args.bucket)):
-        raise ValueError("--from, --to and --bucket must not be empty")
-    append_ledger({"type": "downgrade", "from": args.from_model, "to": args.to_model,
-                   "bucket": args.bucket, "percent": args.percent, "session": args.session})
     return 0
 
 
@@ -1864,6 +1731,19 @@ def _fold_job(summary, record, checks, walls):
         walls.append(wall)
 
 
+def _legacy_background_evidence(record):
+    """A valid historical row establishes coverage, even before the report cutoff."""
+    session = record.get("session")
+    if session is not None and not _record_text(session):
+        return False
+    if record["type"] == "wake":
+        return record.get("trigger") in ("pace", "breaker") and record.get("outcome") in ("prompt", "notice")
+    if record["type"] == "spawn" and record.get("outcome") in ("stage-codex", "stage-fallback", "stage-failed"):
+        edits = record.get("codex_edited", 0)
+        return _valid_spawn_fields(record) and type(edits) is int and edits >= 0
+    return False
+
+
 def fold(records: list, since: datetime.datetime) -> dict:
     """Summarize activity since the cutoff using first checks and latest use verdicts."""
     if since.tzinfo is None:
@@ -1874,10 +1754,9 @@ def fold(records: list, since: datetime.datetime) -> dict:
         "by_tier": {"A": {"jobs": 0, "checked": 0, "passed": 0},
                     "B": {"jobs": 0, "checked": 0, "passed": 0}},
         "tokens": 0, "median_wall_s": None, "unchecked": 0,
-        "bucket_lockouts": {}, "downgrades": {"total": 0, "by_bucket": {}},
         "limit_jobs": 0, "account_week_jobs": 0, "codex_surplus_jobs": 0,
         "by_model": {}, "stops": 0, "nudges": dict.fromkeys(NUDGE_KINDS, 0),
-        "spawns": None, "breaker": None, "wakes": None,
+        "spawns": None, "breaker": None,
         "decisions": {"total": 0, "ineligible": 0, "handed_off": 0, "run": 0, "stayed": 0},
         "used": {"yes": 0, "partly": 0, "no": 0, "unrated": 0},
     }
@@ -1893,43 +1772,27 @@ def fold(records: list, since: datetime.datetime) -> dict:
         kind = record.get("type")
         if kind in ("spawn", "breaker", "wake"):
             row = _background_record(record)
-            if row is None:
+            if row is None and not _legacy_background_evidence(record):
                 continue
             if summary["spawns"] is None:
                 summary["spawns"] = {}
                 summary["breaker"] = dict.fromkeys(BREAKER_OUTCOMES, 0)
-                summary["wakes"] = {trigger: dict.fromkeys(WAKE_OUTCOMES, 0) for trigger in WAKE_TRIGGERS}
-            if timestamp >= since:
+            if row is not None and timestamp >= since:
                 if kind == "spawn":
                     counts = summary["spawns"].setdefault(row["origin"], dict.fromkeys(SPAWN_OUTCOMES, 0))
                     counts[row["outcome"]] += 1
-                elif kind == "breaker":
-                    summary["breaker"][row["outcome"]] += 1
                 else:
-                    summary["wakes"][row["trigger"]][row["outcome"]] += 1
+                    summary["breaker"][row["outcome"]] += 1
             continue
         if timestamp < since:
             continue
-        if record.get("type") == "lockout":
-            counts = summary
-            if "bucket" in record:
-                bucket = record["bucket"]
-                if not isinstance(bucket, str) or not bucket.strip():
-                    continue
-                counts = summary["bucket_lockouts"].setdefault(
-                    bucket, {"lockouts": 0, "locked_s": 0, "unknown_resets": 0})
-            counts["lockouts"] += 1
+        if kind == "lockout" and "bucket" not in record:
+            summary["lockouts"] += 1
             reset = _parse_timestamp(record.get("reset_at"))
             if reset is None:
-                counts["unknown_resets"] += 1
+                summary["unknown_resets"] += 1
             else:
-                counts["locked_s"] += max(0, int((reset - timestamp).total_seconds()))
-        elif record.get("type") == "downgrade":
-            bucket = record.get("bucket")
-            if isinstance(bucket, str) and bucket.strip():
-                summary["downgrades"]["total"] += 1
-                counts = summary["downgrades"]["by_bucket"]
-                counts[bucket] = counts.get(bucket, 0) + 1
+                summary["locked_s"] += max(0, int((reset - timestamp).total_seconds()))
         elif record.get("type") == "decision":
             _fold_decision(summary["decisions"], record, briefs)
         elif record.get("type") == "stop":
@@ -1948,17 +1811,6 @@ def fold(records: list, since: datetime.datetime) -> dict:
 
 def _report_text(summary, days):
     hours, minutes = divmod(summary["locked_s"] // 60, 60)
-    limits = []
-    for label, counts in sorted(summary["bucket_lockouts"].items()):
-        locked_hours, locked_minutes = divmod(counts["locked_s"] // 60, 60)
-        limits.append("{} {} {}, locked {}h{:02d}m".format(
-            label, counts["lockouts"], "lockout" if counts["lockouts"] == 1 else "lockouts",
-            locked_hours, locked_minutes))
-    downgrades = summary["downgrades"]
-    moved = "subagents moved to a cheaper model: {}".format(downgrades["total"])
-    if downgrades["total"]:
-        moved += " ({})".format("; ".join("{} {}".format(label, count)
-                                         for label, count in sorted(downgrades["by_bucket"].items())))
     median = summary["median_wall_s"]
     if median is None:
         median_text = "n/a"
@@ -1968,26 +1820,21 @@ def _report_text(summary, days):
     statuses = summary["by_status"]
     models = ", ".join("{} {}".format(model, count) for model, count in sorted(summary["by_model"].items()))
     tier_a, tier_b = summary["by_tier"]["A"], summary["by_tier"]["B"]
-    spawns, breaker, wakes = summary["spawns"], summary["breaker"], summary["wakes"]
+    spawns, breaker = summary["spawns"], summary["breaker"]
     if spawns is None:
-        background = ["agent starts: unavailable", "breaker stops: unavailable", "wake-ups: unavailable"]
+        background = ["agent starts: unavailable", "breaker stops: unavailable"]
     else:
         origins = ["{} ({})".format(origin, ", ".join(
             "{} {}".format(outcome, counts[outcome]) for outcome in SPAWN_OUTCOMES))
                    for origin, counts in sorted(spawns.items())]
-        wake_counts = ["{} (prompt {}, notice {})".format(trigger, counts["prompt"], counts["notice"])
-                       for trigger, counts in wakes.items()]
         background = [
             "agent starts: " + (", ".join(origins) or "none"),
             "breaker stops: {stopped} stopped, {denied} denied, {error} errors".format(**breaker),
-            "wake-ups: " + ", ".join(wake_counts),
         ]
     return "\n".join([
         "crossfeed report, last {} days".format(days),
         "lockouts: {}; locked: {}h{:02d}m; unknown resets: {}".format(
             summary["lockouts"], hours, minutes, summary["unknown_resets"]),
-        "model limits: " + ("; ".join(limits) if limits else "none"),
-        moved,
         "jobs handed off because of: model limit {limit_jobs}, account week {account_week_jobs}, "
         "Codex surplus {codex_surplus_jobs}".format(**summary),
         "subagent calls: {total}; not eligible: {ineligible}; handed to Codex: {handed_off} (run: {run}); "
@@ -2019,7 +1866,7 @@ def _report(args) -> int:
 
 def main(argv) -> int:
     parser = argparse.ArgumentParser(prog="crossfeed")
-    parser.add_argument("--version", action="version", version="crossfeed 0.5.2")
+    parser.add_argument("--version", action="version", version="crossfeed " + VERSION)
     subcommands = parser.add_subparsers(dest="command", required=True)
     usage = subcommands.add_parser("claude-usage")
     usage.add_argument("--fresh", action="store_true")
@@ -2027,10 +1874,6 @@ def main(argv) -> int:
     usage.set_defaults(handler=_claude_usage)
     stash = subcommands.add_parser("stash")
     stash.set_defaults(handler=_stash)
-    decision = subcommands.add_parser("decision")
-    decision.set_defaults(handler=_decision)
-    nudge = subcommands.add_parser("nudge")
-    nudge.set_defaults(handler=_nudge)
     record = subcommands.add_parser("record")
     record.set_defaults(handler=_record)
     check = subcommands.add_parser("check")
@@ -2052,15 +1895,7 @@ def main(argv) -> int:
     lockout_action.add_argument("--reset-at")
     lockout_action.add_argument("--last", action="store_true")
     lockout.add_argument("--session")
-    lockout.add_argument("--bucket")
     lockout.set_defaults(handler=_lockout)
-    downgrade = subcommands.add_parser("downgrade")
-    downgrade.add_argument("--from", dest="from_model", required=True)
-    downgrade.add_argument("--to", dest="to_model", required=True)
-    downgrade.add_argument("--bucket", required=True)
-    downgrade.add_argument("--percent", type=float, required=True)
-    downgrade.add_argument("--session")
-    downgrade.set_defaults(handler=_downgrade)
     report = subcommands.add_parser("report")
     report.add_argument("--days", type=int, default=7)
     report.add_argument("--json", action="store_true")
@@ -2083,8 +1918,6 @@ def main(argv) -> int:
     run.add_argument("--role-file", metavar="PATH")
     run.add_argument("--output-schema", metavar="PATH")
     run.add_argument("--json", action="store_true")
-    run.add_argument("--slots", type=int, metavar="N")
-    run.add_argument("--heartbeat", type=int, metavar="SECONDS")
     quota = subcommands.add_parser("quota")
     quota.add_argument("--timeout", type=float, default=10.0, metavar="SECONDS")
     args = parser.parse_args(argv)

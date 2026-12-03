@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import { DEFAULTS } from '../../hooks/config'
-import { CODEX_MAX_AGE, INITIAL_PRESSURE, codexStop, codexSurplus, decide, forecast, headroom, headroomCause, pressure, shortWindow, updatePressure } from '../../hooks/policy'
+import { CODEX_MAX_AGE, INITIAL_PRESSURE, codexStop, codexSurplus, decide, forecast, knownHeadroom, headroomCause, pressure, shortWindow, updatePressure } from '../../hooks/policy'
 import type { ClaudeReading, CodexReading, PressureState, Tier } from '../../hooks/policy'
 
 const BASE = 1794902400000
@@ -181,19 +181,19 @@ test('weekly pressure is bounded and combines with five-hour pressure by maximum
 })
 
 test('headroom rejects unknown, empty, exhausted and stale readings', async () => {
-  expect(headroom(undefined, DEFAULTS, BASE)).toBe(0)
-  expect(headroom({ windows: [], limitReached: false, readAt: BASE }, DEFAULTS, BASE)).toBe(0)
-  expect(headroom({ ...weekly(18, 5), limitReached: true }, DEFAULTS, BASE)).toBe(0)
-  expect(headroom(weekly(18, 5), DEFAULTS, BASE + 16 * MINUTE)).toBe(0)
-  expect(headroom(weekly(18, 5), DEFAULTS, BASE + 15 * MINUTE)).toBe(1)
+  expect(knownHeadroom(undefined, DEFAULTS, BASE)).toBe(undefined)
+  expect(knownHeadroom({ windows: [], limitReached: false, readAt: BASE }, DEFAULTS, BASE)).toBe(undefined)
+  expect(knownHeadroom({ ...weekly(18, 5), limitReached: true }, DEFAULTS, BASE)).toBe(0)
+  expect(knownHeadroom(weekly(18, 5), DEFAULTS, BASE + 16 * MINUTE)).toBe(undefined)
+  expect(knownHeadroom(weekly(18, 5), DEFAULTS, BASE + 15 * MINUTE)).toBe(1)
 })
 
 test('headroom scales weekly capacity by days until reset and configured stop percent', async () => {
-  for (const [used, days, expected] of [[18, 5, 1], [80, 7, 0.25], [80, 0, 0], [80, -1, 0], [85, 7, 0], [130, 7, 0], [80, 14, 0.25]] as const) {
-    expect(headroom(weekly(used, days), DEFAULTS, BASE)).toBe(expected)
+  for (const [used, days, expected] of [[18, 5, 1], [80, 7, 0.25], [80, 0, undefined], [80, -1, undefined], [85, 7, 0], [130, 7, 0], [80, 14, 0.25]] as const) {
+    expect(knownHeadroom(weekly(used, days), DEFAULTS, BASE)).toBe(expected)
   }
-  expect(headroom(weekly(80), DEFAULTS, BASE)).toBe(0.25)
-  expect(headroom(weekly(80, 7), { ...DEFAULTS, codexStopPercent: 90 }, BASE)).toBe(0.5)
+  expect(knownHeadroom(weekly(80), DEFAULTS, BASE)).toBe(0.25)
+  expect(knownHeadroom(weekly(80, 7), { ...DEFAULTS, codexStopPercent: 90 }, BASE)).toBe(0.5)
 })
 
 test('headroom takes the minimum across windows and treats six hours as short', async () => {
@@ -201,10 +201,10 @@ test('headroom takes the minimum across windows and treats six hours as short', 
     for (const [usedPercent, expected] of [[89, 1], [90, 0], [91, 0]] as const) {
       const codex = weekly(10, 5)
       codex.windows.push({ minutes, usedPercent })
-      expect(headroom(codex, DEFAULTS, BASE)).toBe(expected)
+      expect(knownHeadroom(codex, DEFAULTS, BASE)).toBe(expected)
     }
   }
-  expect(headroom({ windows: [{ minutes: 361, usedPercent: 80 }], limitReached: false, readAt: BASE }, DEFAULTS, BASE)).toBe(0.25)
+  expect(knownHeadroom({ windows: [{ minutes: 361, usedPercent: 80 }], limitReached: false, readAt: BASE }, DEFAULTS, BASE)).toBe(0.25)
 })
 
 test('auto decision table uses exact tier A headroom and tier B pressure boundaries', async () => {
@@ -281,8 +281,8 @@ test('stops match the literal fixtures that tests/py/test_quota.py checks for th
 test('headroom is exactly one half when the margin is half the taper', async () => {
   // A stop of 80 with 96% of the week left is 80.8; the taper is 19.6 and 71% used leaves 9.8 points.
   const codex = weekly(71, 6.72)
-  expect(headroom(codex, { ...DEFAULTS, codexStopPercent: 80 }, BASE)).toBe(0.5)
-  expect(decide({ tier: 'A', P: 0, g: headroom(codex, { ...DEFAULTS, codexStopPercent: 80 }, BASE), mode: 'auto', claudeKnown: true }).handOff).toBe(true)
+  expect(knownHeadroom(codex, { ...DEFAULTS, codexStopPercent: 80 }, BASE)).toBe(0.5)
+  expect(decide({ tier: 'A', P: 0, g: knownHeadroom(codex, { ...DEFAULTS, codexStopPercent: 80 }, BASE)!, mode: 'auto', claudeKnown: true }).handOff).toBe(true)
 })
 
 test('the long-window stop rises from the configured stop to 100 at the reset', async () => {
@@ -295,13 +295,13 @@ test('the long-window stop rises from the configured stop to 100 at the reset', 
   for (const stop of [0.1, 0.2, 85.5]) {
     for (const days of [undefined, 7, 14]) {
       expect(codexStop(weekly(0, days).windows[0]!, { ...DEFAULTS, codexStopPercent: stop }, BASE)).toBe(stop)
-      expect(headroom(weekly(stop, days), { ...DEFAULTS, codexStopPercent: stop }, BASE)).toBe(0)
+      expect(knownHeadroom(weekly(stop, days), { ...DEFAULTS, codexStopPercent: stop }, BASE)).toBe(0)
     }
   }
   // 85% used with 21 hours left keeps full headroom; at the stop it is zero and the cause names it.
-  expect(headroom(weekly(85, 0.875), DEFAULTS, BASE)).toBe(1)
-  expect(headroom(weekly(92.5, 0.875), DEFAULTS, BASE)).toBe(0.5)
-  expect(headroom(weekly(98.125, 0.875), DEFAULTS, BASE)).toBe(0)
+  expect(knownHeadroom(weekly(85, 0.875), DEFAULTS, BASE)).toBe(1)
+  expect(knownHeadroom(weekly(92.5, 0.875), DEFAULTS, BASE)).toBe(0.5)
+  expect(knownHeadroom(weekly(98.125, 0.875), DEFAULTS, BASE)).toBe(0)
   expect(headroomCause(weekly(98.125, 0.875), DEFAULTS, BASE)).toBe('Codex weekly use is 98%')
   expect(headroomCause(weekly(98, 0.875), DEFAULTS, BASE)).toBe(undefined)
 })
@@ -310,7 +310,7 @@ test('expired windows neither consume headroom nor explain another window’s st
   const expired = { minutes: 300, usedPercent: 100, resetsAt: BASE }
   const fresh = weekly(20, 1)
   fresh.windows.unshift(expired)
-  expect(headroom(fresh, DEFAULTS, BASE)).toBe(1)
+  expect(knownHeadroom(fresh, DEFAULTS, BASE)).toBe(1)
   expect(headroomCause(fresh, DEFAULTS, BASE)).toBe(undefined)
   const stopped = { ...fresh, windows: [expired, ...weekly(98, 1).windows] }
   expect(headroomCause(stopped, DEFAULTS, BASE)).toBe('Codex weekly use is 98%')

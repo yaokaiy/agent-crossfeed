@@ -1,6 +1,6 @@
 {
   "name": "agent-crossfeed",
-  "description": "Routes suitable Claude Code subagent calls to the Codex CLI based on Claude's 5-hour pace, weekly use across all models and by model, and Codex headroom and weekly surplus. Can move subagents to a cheaper Claude model and prompt Claude to hand off checkable tasks.",
+  "description": "Routes suitable Claude Code subagent calls to the Codex CLI based on Claude's five-hour pace, all-models weekly usage, and Codex headroom and surplus. Reports model limits and prompts Claude to hand off checkable tasks.",
   "owner": { "name": "yaokaiy" },
   "plugins": [{ "name": "agent-crossfeed", "source": "./" }]
 }

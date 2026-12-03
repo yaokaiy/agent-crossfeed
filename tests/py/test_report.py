@@ -11,7 +11,50 @@ UTC = datetime.timezone.utc
 
 
 class ReportTests(CrossfeedCase):
-    def test_report_separates_limits(self):
+    def test_052_single_background_row_establishes_zero_counts(self):
+        for row in [
+            {"type": "spawn", "origin": "workflow", "outcome": "stage-codex"},
+            {"type": "wake", "trigger": "pace", "outcome": "notice"},
+        ]:
+            with self.subTest(row=row):
+                self.write_records([dict(row, ts=self.stamp, v=1, session="s")])
+                result = run_crossfeed(["report", "--json"], env=self.env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                summary = json.loads(result.stdout)
+                self.assertEqual(summary["breaker"], {"stopped": 0, "denied": 0, "error": 0})
+                self.assertEqual(summary["spawns"], {})
+
+    def test_mixed_052_ledger(self):
+        rows = [
+            *({"type": "spawn", "origin": "workflow", "outcome": outcome, "agent_index": 2}
+              for outcome in ("stage-codex", "stage-fallback", "stage-failed")),
+            {"type": "lockout", "bucket": "Fable", "reset_at": "unknown"},
+            {"type": "spawn", "origin": "workflow", "outcome": "started"},
+            {"type": "breaker", "task_id": "wf", "outcome": "denied"},
+            {"type": "wake", "trigger": "breaker", "outcome": "notice"},
+            {"type": "downgrade", "from": "fable", "to": "opus", "bucket": "Fable", "percent": 100},
+            {"type": "decision", "eligible": True, "handed_off": False},
+            {"type": "nudge", "kind": "stretch", "calls": 12, "reasons": ["limit"]},
+        ]
+        records = [dict(row, ts=self.stamp, v=1, session="s") for row in rows]
+        self.write_records(records)
+        self.assertEqual(load_crossfeed().read_ledger(), records)
+        result = run_crossfeed(["report", "--json"], env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["spawns"], {"workflow": {"started": 1, "refused": 0, "unconfirmed": 0}})
+        self.assertEqual(report["breaker"]["denied"], 1)
+        self.assertEqual(report["lockouts"], 0)
+        for key in ("wakes", "downgrades", "bucket_lockouts"):
+            self.assertNotIn(key, report)
+        text = run_crossfeed(["report"], env=self.env)
+        self.assertEqual(text.returncode, 0, text.stderr)
+        for label in (b"wake-ups", b"subagents moved to a cheaper model", b"model limits:", b"stage-"):
+            self.assertNotIn(label, text.stdout)
+        self.assertEqual(report["decisions"]["stayed"], 1)
+        self.assertEqual(report["nudges"]["stretch"], 1)
+
+    def test_report_counts_only_five_hour_lockouts(self):
         records = [
             {"type": "lockout", "ts": self.stamp,
              "reset_at": (self.now + datetime.timedelta(hours=2)).isoformat()},
@@ -21,17 +64,13 @@ class ReportTests(CrossfeedCase):
              "reset_at": (self.now + datetime.timedelta(hours=112)).isoformat()},
             {"type": "lockout", "ts": self.stamp, "bucket": "Fable", "reset_at": "unknown"},
         ]
-        records += [{"type": "downgrade", "ts": self.stamp, "from": "fable", "to": "opus",
-                     "bucket": "Fable", "percent": 62.5, "session": None} for _ in range(3)]
         records += [dict(self.job("one"), cause="limit"), dict(self.job("two"), cause="limit"), self.job("three")]
         self.write_records(records)
         result = run_crossfeed(["report"], env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.decode().splitlines()
-        self.assertEqual(lines[1:5], [
+        self.assertEqual(lines[1:3], [
             "lockouts: 1; locked: 2h00m; unknown resets: 0",
-            "model limits: Fable 2 lockouts, locked 112h00m; Opus 1 lockout, locked 25h05m",
-            "subagents moved to a cheaper model: 3 (Fable 3)",
             "jobs handed off because of: model limit 2, account week 0, Codex surplus 0",
         ])
         result = run_crossfeed(["report", "--json"], env=self.env)
@@ -39,21 +78,15 @@ class ReportTests(CrossfeedCase):
         summary = json.loads(result.stdout)
         self.assertEqual(summary, load_crossfeed().fold(records, self.now - datetime.timedelta(days=7)))
         self.assertEqual((summary["lockouts"], summary["locked_s"], summary["unknown_resets"]), (1, 7200, 0))
-        self.assertEqual(summary["bucket_lockouts"], {
-            "Fable": {"lockouts": 2, "locked_s": 112 * 3600, "unknown_resets": 1},
-            "Opus": {"lockouts": 1, "locked_s": 25 * 3600 + 300, "unknown_resets": 0},
-        })
-        self.assertEqual(summary["downgrades"], {"total": 3, "by_bucket": {"Fable": 3}})
         self.assertEqual(summary["limit_jobs"], 2)
 
-    def test_legacy_report_includes_zero_model_counts(self):
+    def test_report_includes_zero_job_cause_counts(self):
         for records in ([], self.sample_records()):
             with self.subTest(empty=not records):
                 self.write_records(records)
                 result = run_crossfeed(["report"], env=self.env)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.decode().splitlines()[2:5], [
-                    "model limits: none", "subagents moved to a cheaper model: 0",
+                self.assertEqual(result.stdout.decode().splitlines()[2:3], [
                     "jobs handed off because of: model limit 0, account week 0, Codex surplus 0",
                 ])
 
@@ -62,17 +95,13 @@ class ReportTests(CrossfeedCase):
         old = (since - datetime.timedelta(seconds=1)).isoformat()
         records = [
             {"type": "lockout", "ts": old, "bucket": "Fable", "reset_at": "unknown"},
-            {"type": "downgrade", "ts": old, "bucket": "Fable"},
             dict(self.job("old", ts=old), cause="limit"),
             {"type": "lockout", "ts": since.isoformat(), "bucket": "Fable", "reset_at": old},
         ]
         for bucket in (None, [], {}, "", 1):
-            records += [{"type": kind, "ts": self.stamp, "bucket": bucket, "reset_at": "unknown"}
-                        for kind in ("lockout", "downgrade")]
+            records.append({"type": "lockout", "ts": self.stamp, "bucket": bucket, "reset_at": "unknown"})
         summary = load_crossfeed().fold(records, since)
         self.assertEqual(summary["lockouts"], 0)
-        self.assertEqual(summary["bucket_lockouts"], {"Fable": {"lockouts": 1, "locked_s": 0, "unknown_resets": 0}})
-        self.assertEqual(summary["downgrades"], {"total": 0, "by_bucket": {}})
         self.assertEqual(summary["limit_jobs"], 0)
 
     def setUp(self):
@@ -301,13 +330,10 @@ class ReportTests(CrossfeedCase):
         self.assertEqual(result.stdout.decode(),
                          "crossfeed report, last 7 days\n"
                          "lockouts: 1; locked: 0h52m; unknown resets: 0\n"
-                         "model limits: none\n"
-                         "subagents moved to a cheaper model: 0\n"
                          "jobs handed off because of: model limit 1, account week 1, Codex surplus 1\n"
                          "subagent calls: 0; not eligible: 0; handed to Codex: 0 (run: 0); stayed on Claude: 0\n"
                          "agent starts: unavailable\n"
                          "breaker stops: unavailable\n"
-                         "wake-ups: unavailable\n"
                          "jobs: 14 (done 12, failed 1, limit 0, timeout 1, interrupted 0); codex tokens: 2900000; median: 6m05s\n"
                          "jobs by model: Codex default 10, custom 2, gpt-6.2-astra 2\n"
                          "launches stopped at the Codex stop: 1\n"
@@ -324,11 +350,10 @@ class ReportTests(CrossfeedCase):
             "by_tier": {"A": {"jobs": 8, "checked": 6, "passed": 5},
                         "B": {"jobs": 6, "checked": 2, "passed": 2}},
             "tokens": 2900000, "median_wall_s": 365.0, "unchecked": 6,
-            "bucket_lockouts": {}, "downgrades": {"total": 0, "by_bucket": {}},
             "limit_jobs": 1, "account_week_jobs": 1, "codex_surplus_jobs": 1,
             "by_model": {"Codex default": 10, "custom": 2, "gpt-6.2-astra": 2},
             "stops": 1, "nudges": {"balance-on": 1, "balance-off": 1, "stretch": 2},
-            "spawns": None, "breaker": None, "wakes": None,
+            "spawns": None, "breaker": None,
             "decisions": {"total": 0, "ineligible": 0, "handed_off": 0, "run": 0, "stayed": 0},
             "used": {"yes": 0, "partly": 0, "no": 0, "unrated": 12},
         }
@@ -349,13 +374,10 @@ class ReportTests(CrossfeedCase):
                 self.assertEqual(result.stdout.decode(),
                                  "crossfeed report, last 7 days\n"
                                  "lockouts: 0; locked: 0h00m; unknown resets: 0\n"
-                                 "model limits: none\n"
-                                 "subagents moved to a cheaper model: 0\n"
                                  "jobs handed off because of: model limit 0, account week 0, Codex surplus 0\n"
                                  "subagent calls: 0; not eligible: 0; handed to Codex: 0 (run: 0); stayed on Claude: 0\n"
                                  "agent starts: unavailable\n"
                                  "breaker stops: unavailable\n"
-                                 "wake-ups: unavailable\n"
                                  "jobs: 0 (done 0, failed 0, limit 0, timeout 0, interrupted 0); codex tokens: 0; median: n/a\n"
                                  "jobs by model: none\n"
                                  "launches stopped at the Codex stop: 0\n"
@@ -363,41 +385,29 @@ class ReportTests(CrossfeedCase):
                                  "first-delivery checks: A 0/0, B 0/0; unchecked: 0\n"
                                  "read job results used: yes 0, partly 0, no 0; not rated: 0\n")
 
-    def test_report_counts_background_events_by_origin_trigger_and_outcome(self):
+    def test_report_counts_background_events_by_origin_and_outcome(self):
         old = (self.now - datetime.timedelta(days=8)).isoformat()
         self.write_records([
             {"type": "spawn", "origin": "fork", "outcome": "started", "ts": old},
             {"type": "spawn", "origin": "agent-tool", "outcome": "started", "ts": self.stamp},
             {"type": "spawn", "origin": "agent-tool", "outcome": "unconfirmed", "ts": self.stamp},
             {"type": "spawn", "origin": "workflow", "outcome": "refused", "ts": self.stamp},
-            {"type": "spawn", "origin": "workflow", "outcome": "stage-codex", "ts": self.stamp},
-            {"type": "spawn", "origin": "workflow", "outcome": "stage-fallback", "ts": self.stamp},
-            {"type": "spawn", "origin": "workflow", "outcome": "stage-failed", "ts": self.stamp},
             {"type": "spawn", "origin": [], "outcome": "refused", "ts": self.stamp},
             {"type": "breaker", "task_id": "job", "outcome": "stopped", "ts": self.stamp},
             {"type": "breaker", "task_id": "agent", "outcome": "denied", "ts": self.stamp},
-            {"type": "wake", "trigger": "pace", "outcome": "prompt", "ts": self.stamp},
-            {"type": "wake", "trigger": "breaker", "outcome": "notice", "ts": self.stamp},
         ])
         result = run_crossfeed(["report", "--json"], env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["spawns"], {
-            "agent-tool": {"started": 1, "refused": 0, "unconfirmed": 1,
-                           "stage-codex": 0, "stage-fallback": 0, "stage-failed": 0},
-            "workflow": {"started": 0, "refused": 1, "unconfirmed": 0,
-                         "stage-codex": 1, "stage-fallback": 1, "stage-failed": 1},
+            "agent-tool": {"started": 1, "refused": 0, "unconfirmed": 1},
+            "workflow": {"started": 0, "refused": 1, "unconfirmed": 0},
         })
         self.assertEqual(report["breaker"], {"stopped": 1, "denied": 1, "error": 0})
-        self.assertEqual(report["wakes"], {"pace": {"prompt": 1, "notice": 0},
-                                          "breaker": {"prompt": 0, "notice": 1}})
         text = run_crossfeed(["report"], env=self.env).stdout.decode()
-        self.assertIn("agent starts: agent-tool (started 1, refused 0, unconfirmed 1, "
-                      "stage-codex 0, stage-fallback 0, stage-failed 0), "
-                      "workflow (started 0, refused 1, unconfirmed 0, "
-                      "stage-codex 1, stage-fallback 1, stage-failed 1)\n", text)
+        self.assertIn("agent starts: agent-tool (started 1, refused 0, unconfirmed 1), "
+                      "workflow (started 0, refused 1, unconfirmed 0)\n", text)
         self.assertIn("breaker stops: 1 stopped, 1 denied, 0 errors\n", text)
-        self.assertIn("wake-ups: pace (prompt 1, notice 0), breaker (prompt 0, notice 1)\n", text)
 
     def test_report_distinguishes_older_events_from_legacy_ledger(self):
         old = (self.now - datetime.timedelta(days=8)).isoformat()
@@ -458,7 +468,7 @@ class ReportTests(CrossfeedCase):
         result = run_crossfeed(["report"], env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.decode().splitlines()
-        self.assertEqual(lines[4:6], [
+        self.assertEqual(lines[2:4], [
             "jobs handed off because of: model limit 0, account week 0, Codex surplus 0",
             "subagent calls: 6; not eligible: 1; handed to Codex: 4 (run: 1); stayed on Claude: 1",
         ])

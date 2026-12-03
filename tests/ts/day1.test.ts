@@ -71,13 +71,13 @@ for (const lockout of [false, true]) {
         expect(route?.reason.includes('burst')).toBe(true)
         expect(route?.reason.includes('2 earlier subagent calls')).toBe(true)
         expect(core.lastDecision().includes(route!.reason)).toBe(true)
-        expect(core.denial(route!, B, '/project', now).includes(route!.reason)).toBe(true)
+        expect(core.denial(route!, B, '/project', now, core.lastRecord()!).includes(route!.reason)).toBe(true)
       }
     }
     expect(core.describe(BASE + 73000).includes(`eligible calls stayed on Claude in 10 minutes: ${lockout ? 0 : 2}`)).toBe(true)
     if (!lockout) {
       expect(core.takeNotices()).toEqual([])
-      for (let i = 0; i < 20; i++) expect(core.toolCall('Bash', false)).toBe(undefined)
+      for (let i = 0; i < 20; i++) expect(core.toolCall('Bash')).toBe(undefined)
     }
   })
 }
@@ -136,7 +136,7 @@ test('lockout pressure cools after warmup, high usage overrides it, and unknown 
 test('session lockout seeds only the next window and newer known reset wins', async () => {
   const core = createCore(DEFAULTS, '/plugin/crossfeed.py')
   core.measure(reading(97), BASE)
-  core.stopFailure('rate_limit', BASE)
+  core.stopFailure('rate_limit')
   core.measure(reading(2), BASE + MINUTE)
   expect(core.status(BASE + MINUTE).endsWith('· pressure 0')).toBe(true)
   core.setCodex(codex())
@@ -222,13 +222,13 @@ test('takeNotices drains once without resetting the stretch counter', async () =
   const core = createCore({ ...DEFAULTS, stretchCalls: 2 }, '/plugin/crossfeed.py', "it's session")
   core.setCodex(codex())
   core.measure(reading(85), BASE)
-  core.toolCall('Bash', false)
+  core.toolCall('Bash')
   expect(core.takeNotices().length).toBe(1)
   expect(core.takeNotices()).toEqual([])
-  expect(core.toolCall('Bash', false)?.text.includes('--session ' + shellQuote("it's session"))).toBe(true)
+  expect(core.toolCall('Bash')?.text.includes('--session ' + shellQuote("it's session"))).toBe(true)
   expect(core.userPrompt()).toEqual([])
-  expect(core.toolCall('Bash', false)).toBe(undefined)
-  expect(core.toolCall('Bash', false)).not.toBe(undefined)
+  expect(core.toolCall('Bash')).toBe(undefined)
+  expect(core.toolCall('Bash')).not.toBe(undefined)
 })
 
 test('reminder says when to add --write and quotes session; static guidance covers missing CLI', async () => {

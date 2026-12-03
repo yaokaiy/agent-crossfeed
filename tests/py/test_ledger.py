@@ -13,12 +13,12 @@ from helpers import CROSSFEED, CrossfeedCase, load_crossfeed, run_crossfeed
 
 class DecisionTests(CrossfeedCase):
     def test_decision_round_trip_replaces_metadata(self):
-        decision = {"eligible": True, "handed_off": False, "note": "检查 naïve",
+        decision = {"type": "decision", "eligible": True, "handed_off": False, "note": "检查 naïve",
                     "detail": {"items": [None, 1, "first\r\nsecond"]}}
-        payload = json.dumps(dict(decision, type="job", v=7, ts="old"), ensure_ascii=False, indent=2)
-        payload = ("\ufeff \r\n" + payload.replace("\n", "\r\n") + "\r\n").encode("utf-8")
-        result = run_crossfeed(["decision"], stdin=payload, env=self.env)
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+        payload = json.dumps(dict(decision, type="decision", v=7, ts="old"), ensure_ascii=False)
+        payload = ("\ufeff " + payload + "\r\n").encode("utf-8")
+        result = run_crossfeed(["record"], stdin=payload, env=self.env)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b'{"written": 1, "skipped": 0}\n', b""))
         record, = load_crossfeed().read_ledger()
         self.assertEqual(next(iter(record)), "type")
         self.assertRegex(record["ts"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
@@ -34,24 +34,24 @@ class DecisionTests(CrossfeedCase):
             ({"percent": 0, "line": None, "state": "unknown"}, None, None),
         ):
             with self.subTest(week=week, surplus=surplus):
-                decision = {"eligible": True, "handed_off": bool(cause), "cause": cause,
+                decision = {"type": "decision", "eligible": True, "handed_off": bool(cause), "cause": cause,
                             "account_week": week, "codex_surplus": surplus}
-                result = run_crossfeed(["decision"], stdin=json.dumps(decision).encode(), env=self.env)
+                result = run_crossfeed(["record"], stdin=json.dumps(decision).encode(), env=self.env)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 record = load_crossfeed().read_ledger()[-1]
                 self.assertEqual((record["account_week"], record["codex_surplus"], record["cause"]),
                                  (week, round(surplus, 1) if surplus is not None else None, cause))
 
     def test_decision_accepts_exact_byte_limit(self):
-        payload = b'{"eligible":true,"handed_off":true}'.ljust(16384)
-        result = run_crossfeed(["decision"], stdin=payload, env=self.env)
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+        payload = b'{"type":"decision","eligible":true,"handed_off":true}'.ljust(16384 + len(b'"type":"decision",'))
+        result = run_crossfeed(["record"], stdin=payload, env=self.env)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b'{"written": 1, "skipped": 0}\n', b""))
         record, = load_crossfeed().read_ledger()
         self.assertIs(record["eligible"], True)
         self.assertIs(record["handed_off"], True)
 
     def test_invalid_decisions_leave_the_ledger_unchanged(self):
-        prefix = b'{"eligible":true,"handed_off":false'
+        prefix = b'{"type":"decision","eligible":true,"handed_off":false'
         invalid = {
             "empty": b"", "whitespace": b" \t\r\n", "syntax": b"{bad",
             "array": b"[]", "string": b'"decision"',
@@ -59,8 +59,8 @@ class DecisionTests(CrossfeedCase):
             "-Infinity": prefix + b',"note":-Infinity}',
             "overflow": prefix + b',"note":1e400}',
             "negative overflow": prefix + b',"note":[-1e400]}',
-            "handed off but not eligible": b'{"eligible":false,"handed_off":true}',
-            "oversize": (prefix + b"}").ljust(16385),
+            "handed off but not eligible": b'{"type":"decision","eligible":false,"handed_off":true}',
+            "oversize": (prefix + b"}").ljust(16385 + len(b'"type":"decision",')),
             "encoding": prefix + b',"note":"\xff"}',
             "surrogate value": prefix + br',"note":["\ud800"]}',
             "surrogate key": prefix + br',"\ud800":null}',
@@ -71,7 +71,7 @@ class DecisionTests(CrossfeedCase):
             "surplus type": prefix + b',"codex_surplus":false}',
         }
         for field in ("eligible", "handed_off"):
-            decision = {"eligible": True, "handed_off": False}
+            decision = {"type": "decision", "eligible": True, "handed_off": False}
             del decision[field]
             invalid["missing " + field] = json.dumps(decision).encode()
             for value in (0, 1, None, "true"):
@@ -82,10 +82,9 @@ class DecisionTests(CrossfeedCase):
                 ledger.write_bytes(original)
             for case, payload in invalid.items():
                 with self.subTest(case=case, existing=original is not None):
-                    result = run_crossfeed(["decision"], stdin=payload, env=self.env)
-                    self.assertEqual(result.returncode, 2, result.stderr)
-                    self.assertEqual(result.stdout, b"")
-                    self.assertTrue(result.stderr.startswith(b"crossfeed: "), result.stderr)
+                    result = run_crossfeed(["record"], stdin=payload, env=self.env)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout), {"written": 0, "skipped": 1 if payload else 0})
                     if original is None:
                         self.assertFalse(ledger.exists())
                     else:
@@ -98,9 +97,9 @@ class NudgeTests(CrossfeedCase):
                                      ("balance-off", [], None), ("stretch", ["任意"], 12)):
             with self.subTest(kind=kind):
                 nudge = {"session": "session-1", "kind": kind, "reasons": reasons, "calls": calls}
-                payload = json.dumps(dict(nudge, type="job", v=2, ts="old"), ensure_ascii=False).encode("utf-8-sig")
-                result = run_crossfeed(["nudge"], stdin=payload.ljust(16384), env=self.env)
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+                payload = json.dumps(dict(nudge, type="nudge", v=2, ts="old"), ensure_ascii=False).encode("utf-8-sig")
+                result = run_crossfeed(["record"], stdin=payload.ljust(16384 + len(b'"type":"nudge",')), env=self.env)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b'{"written": 1, "skipped": 0}\n', b""))
                 record = load_crossfeed().read_ledger()[-1]
                 self.assertEqual(record, dict(nudge, type="nudge", v=1, ts=record["ts"]))
                 self.assertNotEqual(record["ts"], "old")
@@ -109,9 +108,9 @@ class NudgeTests(CrossfeedCase):
         ledger = self.home / "ledger.jsonl"
         original = b'{"type":"existing"}\n'
         ledger.write_bytes(original)
-        nudge = {"kind": "stretch", "reasons": [], "calls": 0}
+        nudge = {"type": "nudge", "kind": "stretch", "reasons": [], "calls": 0}
         valid = json.dumps(nudge).encode()
-        invalid = [b"", b"{}", b"[]", b"null", b"{", b"\xff", valid.ljust(16385)]
+        invalid = [b"", b"{}", b"[]", b"null", b"{", b"\xff", valid.ljust(16385 + len(b'"type":"nudge",'))]
         invalid += [valid[:-1] + b',"extra":' + value + b"}" for value in
                     (b"NaN", b"Infinity", b"-Infinity", b"1e400", br'"\ud800"')]
         for field, values in (("kind", ["other", 1, []]), ("reasons", ["limit", [1], None]),
@@ -120,41 +119,18 @@ class NudgeTests(CrossfeedCase):
             invalid.extend(json.dumps(dict(nudge, **{field: value})).encode() for value in values)
         for index, payload in enumerate(invalid):
             with self.subTest(case=index):
-                result = run_crossfeed(["nudge"], stdin=payload, env=self.env)
-                self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertEqual(result.stdout, b"")
+                result = run_crossfeed(["record"], stdin=payload, env=self.env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"written": 0, "skipped": 1 if payload else 0})
                 self.assertEqual(ledger.read_bytes(), original)
 
 
 class LedgerTests(CrossfeedCase):
-    def test_bucket_lockout_record(self):
-        reset = "2026-11-23T22:00:00Z"
-        args = ["lockout", "--reset-at", reset, "--bucket", "Fable", "--session", "s1"]
-        for _ in range(2):
-            result = run_crossfeed(args, env=self.env)
-            self.assertEqual(result.returncode, 0, result.stderr)
-        crossfeed = load_crossfeed()
-        record, = crossfeed.read_ledger()
-        self.assertEqual(record, {"v": 1, "type": "lockout", "ts": record["ts"],
-                                  "reset_at": reset, "bucket": "Fable", "session": "s1"})
-        for bucket in ("Opus", None):
-            result = run_crossfeed(["lockout", "--reset-at", reset] +
-                                  (["--bucket", bucket] if bucket else []), env=self.env)
-            self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(crossfeed.read_ledger()), 3)
-        for label in ("", " \t"):
-            result = run_crossfeed(["lockout", "--reset-at", reset, "--bucket", label], env=self.env)
-            self.assertEqual(result.returncode, 2)
-        self.assertEqual(len(crossfeed.read_ledger()), 3)
-
     def test_unknown_reset_is_never_deduplicated(self):
-        # A later week's lockout with an unknown reset is a new lockout, for buckets as for the five-hour window.
-        for bucket in ("Fable", "Fable", "Opus", None, None):
-            result = run_crossfeed(["lockout", "--reset-at", "unknown"] +
-                                  (["--bucket", bucket] if bucket else []), env=self.env)
+        for _ in range(2):
+            result = run_crossfeed(["lockout", "--reset-at", "unknown"], env=self.env)
             self.assertEqual(result.returncode, 0, result.stderr)
-        records = load_crossfeed().read_ledger()
-        self.assertEqual([record.get("bucket") for record in records], ["Fable", "Fable", "Opus", None, None])
+        self.assertEqual(len(load_crossfeed().read_ledger()), 2)
 
     def test_last_ignores_bucket_lockouts(self):
         crossfeed = load_crossfeed()
@@ -166,45 +142,6 @@ class LedgerTests(CrossfeedCase):
         self.assertEqual(self.last_lockout(), {"reset_at": None})
         crossfeed.append_ledger(dict(bucket, bucket=None))
         self.assertEqual(self.last_lockout(), {"reset_at": None})
-
-    def test_downgrade_record(self):
-        args = ["downgrade", "--from", "claude-fable-5-2", "--to", "opus", "--bucket", "Fable"]
-        result = run_crossfeed([*args, "--percent", "62.5"], env=self.env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        record, = load_crossfeed().read_ledger()
-        self.assertEqual(record, {"v": 1, "ts": record["ts"], "type": "downgrade",
-                                  "from": "claude-fable-5-2", "to": "opus", "bucket": "Fable",
-                                  "percent": 62.5, "session": None})
-        for percent in ("nan", "inf", "-1", "1000.1", "abc"):
-            with self.subTest(percent=percent):
-                result = run_crossfeed([*args, "--percent", percent], env=self.env)
-                self.assertEqual(result.returncode, 2)
-        result = run_crossfeed(["downgrade", *args[3:], "--percent", "62.5"], env=self.env)
-        self.assertEqual(result.returncode, 2)
-        self.assertEqual(load_crossfeed().read_ledger(), [record])
-        for percent in ("0", "1000"):
-            result = run_crossfeed([*args, "--percent", percent, "--session", "s2"], env=self.env)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(load_crossfeed().read_ledger()[-1]["session"], "s2")
-
-    def test_concurrent_bucket_lockouts_are_deduplicated(self):
-        children = []
-        try:
-            for bucket in ("Fable", "Opus") * 4:
-                children.append(subprocess.Popen(
-                    [sys.executable, "-I", str(CROSSFEED), "lockout", "--reset-at",
-                     "2026-11-23T22:00:00Z", "--bucket", bucket],
-                    env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
-            for child in children:
-                stdout, stderr = child.communicate(timeout=10)
-                self.assertEqual(child.returncode, 0, (stdout, stderr))
-        finally:
-            for child in children:
-                if child.poll() is None:
-                    child.kill()
-                child.communicate()
-        self.assertEqual(sorted(record["bucket"] for record in load_crossfeed().read_ledger()),
-                         ["Fable", "Opus"])
 
     def test_append_and_read_round_trip(self):
         crossfeed = load_crossfeed()
@@ -344,7 +281,8 @@ for number in range(200):
     def test_version(self):
         result = run_crossfeed(["--version"], env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, b"crossfeed 0.5.2\n")
+        manifest = CROSSFEED.parent.parent / ".claude-plugin" / "plugin.json"
+        self.assertEqual(result.stdout.decode().strip(), "crossfeed " + json.loads(manifest.read_text())["version"])
 
     def test_data_directory_and_job_files_are_private_with_permissive_umask(self):
         self.home.rmdir()

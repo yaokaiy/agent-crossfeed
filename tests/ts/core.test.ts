@@ -15,7 +15,7 @@ const C = { prompt: 'Design the API for the billing module. '.repeat(4) }
 
 function agentCall(core: Core, call: AgentCall, cwd: string, now: number): { deny: string } | undefined {
   const route = core.route(call, now)
-  return route ? { deny: core.denial(route, call, cwd, now) } : undefined
+  return route ? { deny: core.denial(route, call, cwd, now, core.lastRecord()!) } : undefined
 }
 
 function codex(now = BASE): CodexReading {
@@ -87,43 +87,42 @@ test('resuming reuses an undated shed cutoff only in its own window', async () =
   }
 })
 
-test('a pace warning without tasks leaves a later pace crossing eligible to wake', async () => {
-  const core = createCore(DEFAULTS, SCRIPT)
-  measure(core, 10)
-  measure(core, 50, BASE + 10 * MINUTE)
-  expect(core.takeNotices().filter(notice => notice.text.includes('window will fill before reset')).length).toBe(1)
-  core.background.registerTask({ id: 'workflow' })
-  measure(core, 50, BASE + 10 * MINUTE)
-  core.background.releaseWakes()
-  expect(core.background.takeWake(true)).toBe(undefined)
-  measure(core, 50, BASE + 20 * MINUTE)
-  measure(core, 80, BASE + 30 * MINUTE)
-  expect(core.takeNotices().filter(notice => notice.text.includes('window will fill before reset')).length).toBe(0)
-  core.background.releaseWakes()
-  expect(core.background.takeWake(true)?.row).toEqual({ type: 'wake', session: null, trigger: 'pace', outcome: 'prompt' })
+test('pace delivery survives an off/auto cycle exactly once', async () => {
+  for (const registered of [true, false]) {
+    const core = createCore(DEFAULTS, SCRIPT)
+    if (registered) core.background.registerTask({ id: 'workflow' })
+    const warnings = () => core.takeNotices().filter(note => note.text.includes('window will fill before reset'))
+    measure(core, 10)
+    measure(core, 50, BASE + 10 * MINUTE)
+    core.setMode('off')
+    measure(core, 50, BASE + 20 * MINUTE)
+    expect(warnings()).toEqual([])
+    core.setMode('auto')
+    measure(core, 80, BASE + 30 * MINUTE)
+    const delivered = warnings()
+    expect(delivered.length).toBe(1)
+    expect(delivered[0]!.text.includes('Please keep a hand-off note')).toBe(registered)
+    core.setMode('off')
+    measure(core, 80, BASE + 40 * MINUTE)
+    core.setMode('auto')
+    measure(core, 95, BASE + 50 * MINUTE)
+    expect(warnings()).toEqual([])
+  }
 })
 
-test('off releases a discarded pace wake without reopening a delivered one', async () => {
+test('a later pace crossing queues hand-off advice for newly registered background work', async () => {
   const core = createCore(DEFAULTS, SCRIPT)
-  core.background.registerTask({ id: 'workflow' })
   measure(core, 10)
   measure(core, 50, BASE + 10 * MINUTE)
-  core.background.releaseWakes()
-  expect(core.background.hasWake()).toBe(true)
-  core.setMode('off')
-  expect(core.background.hasWake()).toBe(false)
-  core.setMode('auto')
+  const first = core.takeNotices()
+  expect(first.some(note => note.text.includes('window will fill before reset'))).toBe(true)
+  core.background.registerTask({ id: 'workflow' })
+  measure(core, 50, BASE + 10 * MINUTE)
+  expect(core.takeNotices().some(note => note.text.includes('hand-off note'))).toBe(false)
   measure(core, 50, BASE + 20 * MINUTE)
   measure(core, 80, BASE + 30 * MINUTE)
-  core.background.releaseWakes()
-  expect(core.background.takeWake(true)?.row).toEqual({ type: 'wake', session: null, trigger: 'pace', outcome: 'prompt' })
-
-  core.setMode('off')
-  core.setMode('auto')
-  measure(core, 80, BASE + 40 * MINUTE)
-  measure(core, 90, BASE + 50 * MINUTE)
-  core.background.releaseWakes()
-  expect(core.background.takeWake(true)).toBe(undefined)
+  expect(core.takeNotices().some(note => note.text.includes('Please keep a hand-off note'))).toBe(true)
+  expect(core.takeNotices()).toEqual([])
 })
 
 test('status explains the shed threshold, short-window lines and missing or expired readings', async () => {
@@ -258,27 +257,26 @@ test('stretch reminders count only main-loop tools and occur once per prompt', a
   const core = createCore(DEFAULTS, SCRIPT)
   heavy(core)
   for (let i = 0; i < 12; i++) {
-    expect(core.toolCall('Bash', true)).toBe(undefined)
-    expect(core.toolCall('Agent', false)).toBe(undefined)
+    expect(core.toolCall('Agent')).toBe(undefined)
   }
-  for (let i = 1; i < 12; i++) expect(core.toolCall('Bash', false)).toBe(undefined)
-  expect(core.toolCall('Bash', false)?.text.includes('12 main-loop tool calls')).toBe(true)
-  expect(core.toolCall('Bash', false)).toBe(undefined)
+  for (let i = 1; i < 12; i++) expect(core.toolCall('Bash')).toBe(undefined)
+  expect(core.toolCall('Bash')?.text.includes('12 main-loop tool calls')).toBe(true)
+  expect(core.toolCall('Bash')).toBe(undefined)
   core.userPrompt()
-  for (let i = 1; i < 12; i++) expect(core.toolCall('Bash', false)).toBe(undefined)
-  expect(core.toolCall('Bash', false)?.text.includes('12 main-loop tool calls')).toBe(true)
+  for (let i = 1; i < 12; i++) expect(core.toolCall('Bash')).toBe(undefined)
+  expect(core.toolCall('Bash')?.text.includes('12 main-loop tool calls')).toBe(true)
 })
 
 test('all seven counted tools contribute and low pressure gives no reminder', async () => {
   const core = createCore({ ...DEFAULTS, stretchCalls: 7 }, SCRIPT)
   heavy(core)
   for (const tool of ['Bash', 'Edit', 'Write', 'Read', 'Grep', 'Glob']) {
-    expect(core.toolCall(tool, false)).toBe(undefined)
+    expect(core.toolCall(tool)).toBe(undefined)
   }
-  expect(core.toolCall('NotebookEdit', false)?.text.includes('7 main-loop tool calls')).toBe(true)
+  expect(core.toolCall('NotebookEdit')?.text.includes('7 main-loop tool calls')).toBe(true)
   const quiet = createCore(DEFAULTS, SCRIPT)
   measure(quiet, 5)
-  for (let i = 0; i < 20; i++) expect(quiet.toolCall('Bash', false)).toBe(undefined)
+  for (let i = 0; i < 20; i++) expect(quiet.toolCall('Bash')).toBe(undefined)
 })
 
 test('off mode suppresses steering notices and reminders and mode changes stay local', async () => {
@@ -288,7 +286,7 @@ test('off mode suppresses steering notices and reminders and mode changes stay l
   expect(core.userPrompt()).toEqual([])
   measure(core, 95, BASE + 25 * MINUTE)
   expect(core.userPrompt()).toEqual([])
-  for (let i = 0; i < 20; i++) expect(core.toolCall('Bash', false)).toBe(undefined)
+  for (let i = 0; i < 20; i++) expect(core.toolCall('Bash')).toBe(undefined)
   core.setMode('always')
   expect(agentCall(core, B, CWD, BASE + 25 * MINUTE)?.deny.includes('--tier B')).toBe(true)
   expect(DEFAULTS.mode).toBe('auto')
@@ -297,14 +295,14 @@ test('off mode suppresses steering notices and reminders and mode changes stay l
 
 test('lockouts require rate_limit and at least 95 percent usage', async () => {
   const core = createCore(DEFAULTS, SCRIPT)
-  expect(core.stopFailure('rate_limit', BASE)).toBe(undefined)
+  expect(core.stopFailure('rate_limit')).toBe(undefined)
   measure(core, 97)
-  expect(core.stopFailure('rate_limit', BASE)).toEqual({ resetAt: '2026-11-17T13:00:00.000Z' })
-  expect(core.stopFailure('overloaded', BASE)).toBe(undefined)
+  expect(core.stopFailure('rate_limit')).toEqual({ resetAt: '2026-11-17T13:00:00.000Z' })
+  expect(core.stopFailure('overloaded')).toBe(undefined)
   measure(core, 40)
-  expect(core.stopFailure('rate_limit', BASE)).toBe(undefined)
+  expect(core.stopFailure('rate_limit')).toBe(undefined)
   core.measure({ fiveHour: { percentUsed: 95 } }, BASE)
-  expect(core.stopFailure('rate_limit', BASE)).toEqual({ resetAt: 'unknown' })
+  expect(core.stopFailure('rate_limit')).toEqual({ resetAt: 'unknown' })
   cleanStatus(core)
 })
 
@@ -372,11 +370,11 @@ test('route returns the fit reason and denial uses the saved file or a safe fall
   const route = core.route(call, BASE)
   expect(route).toEqual({ tier: 'A', reason: 'has a check command and is implementation-type work' })
   if (!route) throw new Error('expected handoff')
-  const saved = core.denial(route, call, CWD, BASE, '/tmp/检查 brief.md')
+  const saved = core.denial(route, call, CWD, BASE, core.lastRecord()!, '/tmp/检查 brief.md')
   expect(saved.includes("--brief-file '/tmp/检查 brief.md'")).toBe(true)
   expect(saved.includes('The brief you just wrote is saved.')).toBe(true)
   expect(saved.includes('<<')).toBe(false)
-  const fallback = core.denial(route, call, CWD, BASE)
+  const fallback = core.denial(route, call, CWD, BASE, core.lastRecord()!)
   const delimiter = fallback.split('\n')[5] ?? ''
   expect(delimiter.startsWith('CROSSFEED_BRIEF_' + BASE.toString(36))).toBe(true)
   expect(call.prompt.includes(delimiter)).toBe(false)
@@ -412,7 +410,6 @@ test('describe remembers the last actual decision and preserves policy reasons',
 })
 
 const LIMIT_RESET = Date.parse('2026-11-23T22:00:00Z')
-const SPAWN = { subagentType: 'general-purpose', fork: false, parentModel: 'claude-fable-5-2' }
 function limitCore(percent = 62, main = 'claude-fable-5-2', age = 0, fiveHour: number | undefined = 10) {
   const core = createCore(DEFAULTS, SCRIPT)
   if (fiveHour !== undefined) measure(core, fiveHour)
@@ -422,46 +419,19 @@ function limitCore(percent = 62, main = 'claude-fable-5-2', age = 0, fiveHour: n
   return core
 }
 
-test('a tier B call on an ahead model is handed off at low pressure, including before five-hour data', async () => {
-  for (const fiveHour of [10, undefined, 80]) {
-    const core = limitCore(62, 'claude-fable-5-2', 0, fiveHour)
-    // Explicit undefined must remove the helper default's five-hour reading.
-    if (fiveHour === undefined) core.measure({}, BASE)
-    const route = core.route(B, BASE)
-    expect(route?.tier).toBe('B')
-    const denial = core.denial(route!, B, CWD, BASE)
-    expect(denial.includes('Fable weekly 62% used')).toBe(true)
-    expect(denial.includes('--cause limit')).toBe(fiveHour !== 80)
-  }
-  for (const [main, age] of [['claude-opus-5-5', 0], ['fable', 21 * MINUTE], ['fable', -6 * MINUTE]] as const) {
-    const core = limitCore(62, main, age)
-    expect(core.route(B, BASE)).toBe(undefined)
-    expect(core.lastDecision().includes('pressure is low')).toBe(true)
-  }
-  // The main loop's display name counts; a call that names the model stays on Claude.
-  expect(limitCore(62, 'Fable 5.2').route(B, BASE)?.cause).toBe('limit')
-  const named = limitCore(62, 'opus')
-  expect(named.route({ ...B, model: 'Fable 5.2' }, BASE)).toBe(undefined)
-  expect(named.lastRecord()?.reason).toBe('the call names model Fable 5.2')
-  expect(limitCore().route({ ...B, model: 'opus' }, BASE)).toBe(undefined)
+test('a family limit alone leaves tier B on Claude with or without a five-hour reading', async () => {
+  const core = limitCore()
+  expect(core.route(B, BASE)).toBe(undefined)
+  core.measure({}, BASE)
+  expect(core.route(B, BASE)).toBe(undefined)
+  expect(core.lastRecord()?.reason).toBe('no Claude reading yet')
 })
-
 test('tier A keeps its headroom rule while Fable is ahead', async () => {
   const core = limitCore()
   core.setCodex({ ...codex(), windows: [{ minutes: 10080, usedPercent: 77, resetsAt: BASE + 7 * 1440 * MINUTE }] })
   expect(core.route(A, BASE)).toBe(undefined)
   expect(core.lastDecision().includes('headroom is low')).toBe(true)
-  expect(core.route(B, BASE)?.tier).toBe('B')
-})
-
-test('spawnModel uses the event parent and protects custom agent definitions', async () => {
-  const core = limitCore()
-  expect(core.spawnModel(SPAWN, BASE)).toEqual({ model: 'opus', from: 'claude-fable-5-2', bucket: 'Fable', percent: 62 })
-  expect(core.spawnModel({ ...SPAWN, subagentType: 'Explore' }, BASE)).toBe(undefined)
-  expect(core.spawnModel({ ...SPAWN, parentModel: 'opus' }, BASE)).toBe(undefined)
-  core.setMainModel('opus', BASE)
-  expect(core.spawnModel(SPAWN, BASE)?.model).toBe('opus')
-  expect(core.spawnModel(SPAWN, BASE + 21 * MINUTE)).toBe(undefined)
+  expect(core.route(B, BASE)).toBe(undefined)
 })
 
 test('limit notices fire once per family and state, including a later main-model change', async () => {
@@ -482,64 +452,35 @@ test('limit notices fire once per family and state, including a later main-model
   off.setMainModel('fable', BASE)
   off.setUsage(usage, undefined, BASE)
   expect(off.takeNotices()).toEqual([])
-  expect(off.spawnModel(SPAWN, BASE)).toBe(undefined)
 })
 
 test('stretch reminder fires on an ahead limit once per stretch without five-hour pressure', async () => {
   const core = limitCore()
   core.takeNotices()
-  for (let i = 0; i < 11; i++) expect(core.toolCall('Read', false)).toBe(undefined)
-  expect(core.toolCall('Read', false)?.text.includes('Fable weekly 62% used')).toBe(true)
-  expect(core.toolCall('Read', false)).toBe(undefined)
+  for (let i = 0; i < 11; i++) expect(core.toolCall('Read')).toBe(undefined)
+  expect(core.toolCall('Read')?.text.includes('Fable weekly 62% used')).toBe(true)
+  expect(core.toolCall('Read')).toBe(undefined)
   core.userPrompt()
   core.measure({}, BASE)
-  for (let i = 0; i < 11; i++) core.toolCall('Read', false)
-  expect(core.toolCall('Read', false)?.text.includes('Fable weekly 62% used')).toBe(true)
+  for (let i = 0; i < 11; i++) core.toolCall('Read')
+  expect(core.toolCall('Read')?.text.includes('Fable weekly 62% used')).toBe(true)
 })
 
-test('bucketLockout is separate from five-hour pressure and deduplicates bucket and reset', async () => {
-  const core = limitCore(100)
-  const usage = { readAt: BASE, buckets: [{ label: 'Fable', family: 'fable' as const, usedPercent: 100, resetsAt: LIMIT_RESET }] }
-  core.setUsage(usage, undefined, BASE)
-  expect(core.bucketLockout(BASE)).toEqual({ bucket: 'Fable', resetAt: '2026-11-23T22:00:00.000Z' })
-  expect(core.bucketLockout(BASE)).toBe(undefined)
-  core.setUsage({ ...usage, buckets: [{ ...usage.buckets[0]!, resetsAt: undefined }] }, undefined, BASE)
-  expect(core.bucketLockout(BASE)).toEqual({ bucket: 'Fable', resetAt: 'unknown' })
-  core.setMainModel('opus', BASE)
-  expect(core.bucketLockout(BASE)).toBe(undefined)
-  measure(core, 2, LIMIT_RESET, LIMIT_RESET + 300 * MINUTE)
-  expect(core.status(LIMIT_RESET).endsWith('pressure 0')).toBe(true)
-})
-
-test('limit status and description show state, fallback routing and bounded probe problems', async () => {
+test('limit status and description show state, bounded probe problems', async () => {
   const core = limitCore()
   expect(core.status(BASE).includes('fable wk 62% ahead')).toBe(true)
-  expect(core.describe(BASE).includes('possible handling for general-purpose subagents inheriting fable: hand off or run on opus')).toBe(true)
   expect(core.describe(BASE).includes('usage reading age: 0 seconds')).toBe(true)
   core.setCodex(undefined)
-  expect(core.describe(BASE).includes('possible handling for general-purpose subagents inheriting fable: run on opus')).toBe(true)
   core.setUsage(undefined, 'broken\r\n检查', BASE)
-  expect(core.spawnModel(SPAWN, BASE)).toBe(undefined)
   expect(core.takeNotices()).toEqual([])
   expect(core.usageAge(BASE)).toBe(Infinity)
   expect(core.describe(BASE).includes('usage reading age: never read (broken 检查)')).toBe(true)
 })
 
-test('bucket reset wins over seven-day reset and unknown families never steer', async () => {
-  const core = limitCore(40)
-  core.measure({ sevenDay: { percentUsed: 10, resetsAt: BASE + 7 * 1440 * MINUTE } }, BASE)
-  expect(core.spawnModel(SPAWN, BASE)).toBe(undefined)
-  core.setUsage({ readAt: BASE, buckets: [{ label: 'Fable', family: 'fable', usedPercent: 40 }] }, undefined, BASE)
-  expect(core.spawnModel(SPAWN, BASE)?.model).toBe('opus')
-  core.setUsage({ readAt: BASE, buckets: [{ label: 'Gizmo', usedPercent: 100 }] }, undefined, BASE)
-  expect(core.route(B, BASE)).toBe(undefined)
-  expect(core.spawnModel(SPAWN, BASE)).toBe(undefined)
-})
-
 test('stale limit notices and stretch reminders are not delivered later', async () => {
   const core = limitCore()
   expect(core.takeNotices(BASE + 21 * MINUTE)).toEqual([])
-  for (let i = 0; i < 12; i++) expect(core.toolCall('Read', false, BASE + 21 * MINUTE)).toBe(undefined)
+  for (let i = 0; i < 12; i++) expect(core.toolCall('Read', BASE + 21 * MINUTE)).toBe(undefined)
 })
 
 test('a dropped full notice can be queued again and is marked only on delivery', async () => {
@@ -558,7 +499,7 @@ test('a dropped full notice can be queued again and is marked only on delivery',
   expect(core.takeNotices(now + MINUTE)).toEqual([])
 })
 
-test('newConversation resets notices and stretch while retaining readings, pressure, stays and bucket dedupe', async () => {
+test('newConversation resets notices and stretch while retaining readings, pressure and stays', async () => {
   const core = createCore({ ...DEFAULTS, stretchCalls: 2 }, SCRIPT, 'first-session')
   measure(core, 95)
   core.setCodex(codex())
@@ -567,26 +508,24 @@ test('newConversation resets notices and stretch while retaining readings, press
   expect(core.takeNotices(BASE).map(note => note.text.includes('reserve'))).toEqual([true])
   measure(core, 85)
   expect(core.takeNotices(BASE).length).toBe(2)
-  expect(core.bucketLockout(BASE)?.bucket).toBe('Fable')
   core.setCodex(undefined)
   core.route(B, BASE)
   core.setCodex(codex())
-  core.toolCall('Read', false, BASE)
-  expect(core.toolCall('Read', false, BASE)?.text.includes("--session 'first-session'")).toBe(true)
+  core.toolCall('Read', BASE)
+  expect(core.toolCall('Read', BASE)?.text.includes("--session 'first-session'")).toBe(true)
   const status = core.status(BASE)
   core.newConversation('second-session')
   expect(core.status(BASE)).toBe(status)
   expect(core.usageAge(BASE)).toBe(0)
   expect(core.codexAge(BASE)).toBe(0)
   expect(core.describe(BASE).includes('eligible calls stayed on Claude in 10 minutes: 1')).toBe(true)
-  expect(core.bucketLockout(BASE)).toBe(undefined)
   measure(core, 95)
   expect(core.takeNotices(BASE).map(note => note.text.includes('reserve'))).toEqual([true])
   measure(core, 85)
   expect(core.takeNotices(BASE).length).toBe(2)
   expect(core.takeNotices(BASE)).toEqual([])
-  expect(core.toolCall('Read', false, BASE)).toBe(undefined)
-  expect(core.toolCall('Read', false, BASE)?.text.includes("--session 'second-session'")).toBe(true)
+  expect(core.toolCall('Read', BASE)).toBe(undefined)
+  expect(core.toolCall('Read', BASE)?.text.includes("--session 'second-session'")).toBe(true)
   expect(agentCall(core, B, CWD, BASE)?.deny.includes("--session 'second-session'")).toBe(true)
   // Undelivered old pressure/reserve notices must also be discarded.
   core.newConversation(undefined)
@@ -596,31 +535,6 @@ test('newConversation resets notices and stretch while retaining readings, press
   expect(core.takeNotices(BASE)).toEqual([])
   expect(agentCall(core, B, CWD, BASE)?.deny.includes('--session')).toBe(false)
 })
-
-for (const [family, percent, opusPercent, fallback] of [
-  ['fable', 100, 100, false], ['sonnet', 85, 0, false], ['fable', 62, 0, true],
-] as const) {
-  test(`limit notice recommends only a usable fallback: ${family} ${percent}, opus ${opusPercent}`, async () => {
-    const core = createCore(DEFAULTS, SCRIPT)
-    core.setCodex(codex())
-    core.setMainModel(`claude-${family}-5-5`, BASE)
-    core.setUsage({ readAt: BASE, buckets: [
-      { label: family === 'fable' ? 'Fable' : 'Sonnet only', family, usedPercent: percent, resetsAt: LIMIT_RESET },
-      { label: 'Opus', family: 'opus', usedPercent: opusPercent, resetsAt: LIMIT_RESET },
-    ] }, undefined, BASE)
-    const notes = core.takeNotices(BASE)
-    expect(notes.length).toBe(1)
-    const note = notes[0]!.text
-    expect(note.includes('/model')).toBe(fallback)
-    expect(note.includes('use opus for supported Claude spawns')).toBe(fallback)
-    if (fallback) {
-      expect(note.includes('/model opus')).toBe(true)
-      expect(note.includes('/advisor fable')).toBe(true)
-    } else if (percent < 100) {
-      expect(note.endsWith(' Subagents that stay on Claude keep their model.')).toBe(true)
-    }
-  })
-}
 
 function decisionCore(session = 'session-1') {
   const core = createCore(DEFAULTS, SCRIPT, session)
@@ -693,13 +607,13 @@ test('a recorded description keeps whole characters and stops at 100', async () 
   expect(core.lastRecord()?.description).toBe('检查 naïve\r\n')
 })
 
-test('a model-limit hand-off records the limit and its cause', async () => {
+test('a decision records a model limit for diagnostics', async () => {
   const core = limitCore()
   core.route(B, BASE)
   const record = core.lastRecord()
   expect(record?.limit).toEqual({ label: 'Fable', percent: 62, state: 'ahead' })
-  expect(record?.cause).toBe('limit')
-  expect(record?.handed_off).toBe(true)
+  expect(record?.cause).toBe(null)
+  expect(record?.handed_off).toBe(false)
   core.route({ ...B, model: 'opus' }, BASE)
   expect(core.lastRecord()?.limit).toBe(null)
 })
@@ -732,9 +646,8 @@ test('a refusal built from the decision record states the readings of that decis
   const record = core.lastRecord()
   measure(core, 65, BASE + 1000)
   core.setCodex({ ...codex(BASE + 1000), windows: [{ minutes: 10080, usedPercent: 40, resetsAt: BASE + 5 * 1440 * MINUTE }] })
-  const deny = core.denial(route!, A, CWD, BASE + 1000, undefined, record)
+  const deny = core.denial(route!, A, CWD, BASE + 1000, record!)
   expect(deny.includes('Claude 5h 5%; Codex weekly 18%.')).toBe(true)
-  expect(core.denial(route!, A, CWD, BASE + 1000).includes('Claude 5h 65%')).toBe(true)
 })
 
 test('a refusal built from the decision record states the forecast of that decision', async () => {
@@ -747,9 +660,8 @@ test('a refusal built from the decision record states the forecast of that decis
   expect(Number.isFinite(F)).toBe(true)
   // A much faster rise afterwards changes the live forecast.
   measure(core, 90, decided + MINUTE)
-  const deny = core.denial(route!, A, CWD, decided + MINUTE, undefined, record)
+  const deny = core.denial(route!, A, CWD, decided + MINUTE, record!)
   expect(deny.includes(`Claude 5h 20%, on pace for ${Math.round(F)}%`)).toBe(true)
-  expect(core.denial(route!, A, CWD, decided + MINUTE).includes(`on pace for ${Math.round(F)}%`)).toBe(false)
 })
 
 
@@ -799,7 +711,7 @@ test('an Opus call snapshots both weeks, their reasons and the combined notice',
   }])
   expect(core.takeNotices(BALANCE_TIME)).toEqual([])
   measure(core, 5, BALANCE_TIME)
-  const denial = core.denial(route!, B, CWD, BALANCE_TIME, '/brief', record)
+  const denial = core.denial(route!, B, CWD, BALANCE_TIME, record!, '/brief')
   expect(denial.split('\n')[1]).toBe('Why: tier B; Claude all-models weekly 79% used, ahead of an even pace (66%).')
   expect(denial.includes('--cause account-week')).toBe(true)
   const surplusRoute = core.route(B, BALANCE_TIME)!
@@ -807,7 +719,7 @@ test('an Opus call snapshots both weeks, their reasons and the combined notice',
   expect(surplusRoute.cause).toBe('codex-surplus')
   expect(surplusRecord.account_week).toBe(null)
   core.setCodex(undefined)
-  const surplusDenial = core.denial(surplusRoute, B, CWD, BALANCE_TIME, '/brief', surplusRecord)
+  const surplusDenial = core.denial(surplusRoute, B, CWD, BALANCE_TIME, surplusRecord!, '/brief')
   expect(surplusDenial.split('\n')[1]).toBe('Why: tier B; Codex weekly 40% used, 52 points under an even pace to its reset.')
   expect(surplusDenial.includes('--cause codex-surplus')).toBe(true)
 })
@@ -818,7 +730,7 @@ test('only an auto tier B hand-off changed by a floor records its first applicab
   const fable = (): typeof B => { core.setMainModel('claude-fable-5-2', BALANCE_TIME); return B }
   const opus = (): typeof B => { core.setMainModel('opus', BALANCE_TIME); return B }
   core.setUsage({ buckets: [{ label: 'Fable', family: 'fable', usedPercent: 90 }], readAt: BALANCE_TIME }, undefined, BALANCE_TIME)
-  expect(core.route(fable(), BALANCE_TIME)?.cause).toBe('limit')
+  expect(core.route(fable(), BALANCE_TIME)?.cause).toBe('account-week')
   expect(core.route((opus(), A), BALANCE_TIME)?.tier).toBe('A')
   expect(core.lastRecord()?.cause).toBe(null)
   core.setMode('always')
@@ -830,12 +742,11 @@ test('only an auto tier B hand-off changed by a floor records its first applicab
     expect(core.route(opus(), BALANCE_TIME)).toBe(undefined)
     expect(core.lastRecord()?.reason).toBe('no Claude reading yet')
   }
-  // Burst pressure cannot open the missing five-hour gate, but the family limit can.
-  expect(core.route(fable(), BALANCE_TIME)?.cause).toBe('limit')
+  expect(core.route(fable(), BALANCE_TIME)).toBe(undefined)
   core.measure({ fiveHour: { percentUsed: 5 }, sevenDay: accountWeek }, BALANCE_TIME)
   expect(core.route(fable(), BALANCE_TIME)?.tier).toBe('B')
   expect(core.lastRecord()?.cause).toBe(null)
-  expect(core.lastRecord()?.burst).toBe(2)
+  expect(core.lastRecord()?.burst).toBe(3)
 })
 
 test('the full account week routes even with low positive headroom while main-loop steering stays off', async () => {
@@ -844,7 +755,7 @@ test('the full account week routes even with low positive headroom while main-lo
   core.setCodex({ readAt: BALANCE_TIME, windows: [{ minutes: 10080, usedPercent: 84 }], limitReached: false })
   const route = core.route(B, BALANCE_TIME)!
   expect(route.cause).toBe('account-week')
-  expect(core.denial(route, B, CWD, BALANCE_TIME, '/brief', core.lastRecord()).split('\n')[1]).toBe('Why: tier B; Claude all-models weekly 100% used, limit used up.')
+  expect(core.denial(route, B, CWD, BALANCE_TIME, core.lastRecord()!, '/brief').split('\n')[1]).toBe('Why: tier B; Claude all-models weekly 100% used, limit used up.')
   expect(core.describe(BALANCE_TIME).includes('hand-offs: off')).toBe(true)
   expect(core.takeNotices(BALANCE_TIME)).toEqual([])
 })
@@ -976,9 +887,9 @@ test('reserve wins at delivery over every hand-off notice, while subagent routin
   const core = balanceCore()
   core.setUsage({ readAt: BALANCE_TIME, buckets: [{ family: 'opus', label: 'Opus', usedPercent: 90 }] }, undefined, BALANCE_TIME)
   core.measure({ fiveHour: { percentUsed: 85 }, sevenDay: accountWeek }, BALANCE_TIME)
-  core.toolCall('Bash', false, BALANCE_TIME)
+  core.toolCall('Bash', BALANCE_TIME)
   core.measure({ fiveHour: { percentUsed: 90 }, sevenDay: accountWeek }, BALANCE_TIME)
-  expect(core.toolCall('Read', false, BALANCE_TIME)).toBe(undefined)
+  expect(core.toolCall('Read', BALANCE_TIME)).toBe(undefined)
   expect(core.takeNotices(BALANCE_TIME)).toEqual([{ text: 'crossfeed: Claude 5h 90%; reserve. Please finish the current step, keep a hand-off note and start no new autonomous work.' }])
   expect(core.route(B, BALANCE_TIME)?.tier).toBe('B')
 })
@@ -988,28 +899,28 @@ test('an Opus account-week stretch fires once at the counted call, resets per pr
   core.setCodex({ readAt: BALANCE_TIME, windows: [{ minutes: 300, usedPercent: 10 }], limitReached: false })
   for (let i = 0; i < 2; i++) {
     core.userPrompt(BALANCE_TIME)
-    expect(core.toolCall('Read', false, BALANCE_TIME)).toBe(undefined)
-    const note = core.toolCall('Read', false, BALANCE_TIME)
+    expect(core.toolCall('Read', BALANCE_TIME)).toBe(undefined)
+    const note = core.toolCall('Read', BALANCE_TIME)
     expect(note?.text.includes('run --kind task')).toBe(true)
     expect(note?.text.includes('--codex-stop')).toBe(false)
     expect(note?.text.includes('account-week')).toBe(true)
     expect(note?.nudge).toEqual({ session: 'one', kind: 'stretch', reasons: ['account-week'], calls: 2 })
-    expect(core.toolCall('Read', false, BALANCE_TIME)).toBe(undefined)
+    expect(core.toolCall('Read', BALANCE_TIME)).toBe(undefined)
   }
   core.userPrompt(BALANCE_TIME)
   core.setCodex(undefined)
-  core.toolCall('Read', false, BALANCE_TIME)
-  expect(core.toolCall('Bash', false, BALANCE_TIME)).toBe(undefined)
+  core.toolCall('Read', BALANCE_TIME)
+  expect(core.toolCall('Bash', BALANCE_TIME)).toBe(undefined)
   core.setCodex({ readAt: BALANCE_TIME, windows: [codexWeek], limitReached: false })
-  expect(core.toolCall('Bash', false, BALANCE_TIME)?.nudge?.calls).toBe(3)
+  expect(core.toolCall('Bash', BALANCE_TIME)?.nudge?.calls).toBe(3)
 })
 
 test('the stretch reminder waits past call 12 for a reason and fires once at call 15', async () => {
   const core = decisionCore()
-  for (let count = 1; count <= 14; count++) expect(core.toolCall('Read', false, BASE)).toBe(undefined)
+  for (let count = 1; count <= 14; count++) expect(core.toolCall('Read', BASE)).toBe(undefined)
   core.measure({ fiveHour: { percentUsed: 5 }, sevenDay: { percentUsed: 55, resetsAt: BASE + 3.5 * 1440 * MINUTE } }, BASE)
-  expect(core.toolCall('Read', false, BASE)?.nudge).toEqual({ session: 'session-1', kind: 'stretch', reasons: ['account-week'], calls: 15 })
-  expect(core.toolCall('Read', false, BASE)).toBe(undefined)
+  expect(core.toolCall('Read', BASE)?.nudge).toEqual({ session: 'session-1', kind: 'stretch', reasons: ['account-week'], calls: 15 })
+  expect(core.toolCall('Read', BASE)).toBe(undefined)
 })
 
 test('the last on notice survives unknown Codex headroom but turns off once fresh headroom falls below half', async () => {
@@ -1102,14 +1013,14 @@ test('low headroom blocks pressure, family, balance and stretch advice until the
   const quota = { readAt: BALANCE_TIME, windows: [codexWeek, { minutes: 400, usedPercent: 75.01 }], limitReached: false }
   core.setCodex(quota)
   expect(core.takeNotices(BALANCE_TIME)).toEqual([])
-  core.toolCall('Read', false)
-  expect(core.toolCall('Bash', false)).toBe(undefined)
+  core.toolCall('Read')
+  expect(core.toolCall('Bash')).toBe(undefined)
   expect(core.describe(BALANCE_TIME).includes('52.3 points (headroom below 0.5)')).toBe(true)
   core.setCodex({ ...quota, windows: [codexWeek, { minutes: 400, usedPercent: 75 }] })
   const notices = core.userPrompt(BALANCE_TIME)
   expect(notices.map(item => item.nudge?.kind)).toEqual([undefined, undefined, 'balance-on'])
   expect(notices[0]?.text.includes('pressure')).toBe(true)
   expect(notices[1]?.text.includes('Opus weekly')).toBe(true)
-  core.toolCall('Read', false)
-  expect(core.toolCall('Bash', false)?.nudge?.reasons).toEqual(['pressure', 'limit', 'account-week', 'codex-surplus', 'always'])
+  core.toolCall('Read')
+  expect(core.toolCall('Bash')?.nudge?.reasons).toEqual(['pressure', 'limit', 'account-week', 'codex-surplus', 'always'])
 })

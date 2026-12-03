@@ -2,7 +2,7 @@ import { DEFAULTS } from './config'
 import type { Mode } from './config'
 import type { AccountWeek, BucketState, CodexWindow, FloorCause, HandOffReason, ShortWindow } from './policy'
 
-export type LimitFact = { label: string; family?: string; percent: number; line?: number; resetsAt?: number; state: 'ahead' | 'full' }
+export type LimitFact = { label: string; percent: number; line?: number; resetsAt?: number; state: 'ahead' | 'full' }
 
 function windowReading(window: ShortWindow): string {
   const reset = window.resetsAt === undefined ? 'reset unknown' : 'resets at ' + new Date(window.resetsAt).toISOString()
@@ -16,8 +16,8 @@ export function spawnDenial(window: ShortWindow, workflow: boolean): string {
   return `${windowReading(window)}. crossfeed refuses new background Claude agents while the window is short; this agent did not start.${resume}`
 }
 
-export function paceWarning(window: ShortWindow): string {
-  return `crossfeed: ${windowReading(window)}. At this pace the 5-hour window will fill before reset.`
+export function paceWarning(window: ShortWindow, remindAboutTasks: boolean): string {
+  return `crossfeed: ${windowReading(window)}. At this pace the 5-hour window will fill before reset.${remindAboutTasks ? ' Please keep a hand-off note.' : ''}`
 }
 
 export function shortWindowStatus(shedPercent: number, window: ShortWindow | 'missing' | 'expired-age' | 'expired-reset'): string {
@@ -30,51 +30,14 @@ export function shortWindowStatus(shedPercent: number, window: ShortWindow | 'mi
   return prefix + (window.pace ? 'short (pace line)' : 'not short')
 }
 
-export type WakeStop = { id: string; runId?: string; outcome: 'stopped' | 'denied'; reason?: string }
-
-export function wakeText(window: ShortWindow, stops: WakeStop[]): string {
-  const details = stops.map(({ id, runId, outcome, reason }) => {
-    const run = runId ? (outcome === 'stopped' ? ` (run ${runId}, resume via \`resumeFromRunId\` after reset)` : ` (run ${runId})`) : ''
-    return outcome === 'stopped' ? `Stopped task ${id}${run}.` : `TaskStop denied for task ${id}${run}. ${reason ?? 'Permission denied'}.`
-  })
-  if (!details.length) details.push('At this pace the 5-hour window will fill before reset.')
-  return `crossfeed: ${windowReading(window)}. ${details.join(' ')} Please keep a hand-off note.`
+export function breakerNotice(window: ShortWindow, task: { id: string; runId?: string }, outcome: 'stopped' | 'denied', reason?: string): string {
+  const run = task.runId ? (outcome === 'stopped' ? ` (run ${task.runId}, resume via \`resumeFromRunId\` after reset)` : ` (run ${task.runId})`) : ''
+  const detail = outcome === 'stopped' ? `Stopped task ${task.id}${run}.` : `TaskStop denied for task ${task.id}${run}. ${reason ?? 'Permission denied'}.`
+  return `crossfeed: ${windowReading(window)}. ${detail} Please keep a hand-off note.`
 }
-
-// /advisor takes these names only; a label such as "Sonnet only" is not one.
-const ADVISOR_MODELS = ['fable', 'opus', 'sonnet']
 
 export function shellQuote(s: string): string {
   return "'" + s.replace(/'/g, "'\\''") + "'"
-}
-
-export function shellCommand(argv: readonly string[]): string {
-  return argv.map(arg => /^[A-Za-z0-9_./-]+$/.test(arg) ? arg : shellQuote(arg)).join(' ')
-}
-
-export function stageMarker(nonce: string): string {
-  return `crossfeed-route: ${nonce}`
-}
-
-export function stageFailure(id: string, reason: string): string {
-  return `crossfeed-stage-failed: ${id}: ${reason}`
-}
-
-export type StageChanges = { codexEdited: string[]; workspace?: { observed: string[] | 'unavailable'; headMoved: boolean } }
-
-export function readStageWarning(edited: string[]): string {
-  return `Warning: this read job edited ${edited.length} file(s): ${edited.join(', ')}`
-}
-
-export function stageResult(result: string, path: string, { codexEdited, workspace }: StageChanges): string {
-  const separator = result === '' ? '' : result.endsWith('\n') ? '\n' : '\n\n'
-  const lines = [`Full result: ${path}`, `Codex edits: ${codexEdited.join(', ') || 'none'}`]
-  if (workspace) {
-    lines.push(workspace.observed === 'unavailable' ? 'Workspace changes: unavailable'
-      : `Workspace changes during the run: ${workspace.observed.join(', ') || 'none'}`)
-    if (workspace.headMoved) lines.push('HEAD moved during the run.')
-  } else if (codexEdited.length) lines.push(readStageWarning(codexEdited))
-  return result + separator + lines.join('\n')
 }
 
 export function heredocDelimiter(brief: string, now: number): string {
@@ -107,18 +70,16 @@ function surplusFact(percent: number, points: number): string {
   return `Codex weekly ${Math.round(percent)}% used, ${Math.floor(points)} points under an even pace to its reset`
 }
 
-export function denyText(a: { tier: 'A' | 'B'; reason: string; u: number; F?: number; codexPercent?: number; command: string; saved: boolean; delimiter?: string; limit?: LimitFact; cause?: FloorCause; account?: AccountWeek; surplus?: number }): string {
+export function denyText(a: { tier: 'A' | 'B'; reason: string; u: number; F?: number; codexPercent?: number; command: string; saved: boolean; delimiter?: string; cause?: FloorCause; account?: AccountWeek; surplus?: number }): string {
   const pace = a.F === undefined ? '' : `, on pace for ${Math.round(a.F)}%`
   const codex = a.codexPercent === undefined ? '' : `; Codex weekly ${Math.round(a.codexPercent)}%`
   let why = `Why: tier ${a.tier} (${a.reason}). Claude 5h ${Math.round(a.u)}%${pace}${codex}.`
   if (a.cause === 'codex-surplus' && a.surplus !== undefined && a.codexPercent !== undefined) {
     why = `Why: tier ${a.tier}; ${surplusFact(a.codexPercent, a.surplus)}.`
-  } else {
-    const limit = a.cause === 'account-week' && a.account ? { ...a.account, label: 'Claude all-models' } : a.limit
-    if (limit?.percent !== undefined) {
-      const detail = limit.state === 'full' ? ', limit used up' : limit.line === undefined ? '' : `, ahead of an even pace (${Math.round(limit.line)}%)`
-      why = `Why: tier ${a.tier}; ${limit.label} weekly ${Math.round(limit.percent)}% used${detail}.`
-    }
+  } else if (a.cause === 'account-week' && a.account?.percent !== undefined) {
+    const { state, line, percent } = a.account
+    const detail = state === 'full' ? ', limit used up' : line === undefined ? '' : `, ahead of an even pace (${Math.round(line)}%)`
+    why = `Why: tier ${a.tier}; Claude all-models weekly ${Math.round(percent)}% used${detail}.`
   }
   return [
     'crossfeed: run this on Codex instead of a Claude subagent.',
@@ -138,7 +99,7 @@ export function staticSection(script: string, codexStopPercent = DEFAULTS.codexS
     'This session can hand self-contained work to the Codex CLI, which runs on a separate subscription. crossfeed watches both quotas and tells you when to use it.',
     '- When a subagent call is refused with a message that starts with "crossfeed:", run the command in that message. Do not retry the subagent.',
     '- When a crossfeed notice says hand-offs are on, decide at the start of each task, before your first command: if its core is execution with a result you can check (run the tests and fix until they pass, a change across several files, three or more dependent shell steps, a search or data analysis over many files), write a full brief and run it on Codex. Keep talking with the user, design, architecture and UX decisions, steps that need tools only you have, and edits under about 20 lines for yourself.',
-    '- An eligible workflow stage can carry a `crossfeed-stage` block with `v`, `id`, `executor`, `kind` and optional `schema`. The default `auto` follows the routing policy and may run on Claude, while `executor: codex` requires `schema` and fails if Codex cannot run the stage. Codex stages use your Codex permissions. A Codex `task` stage may edit the session checkout. Serialize stages that could edit the same files. For worktree isolation, use ordinary Claude admission. Leave stages that need Claude-only MCP tools, skills or agent types unmarked. Launch heavy workflows one at a time while hand-offs are on.',
+    '- Launch heavy workflows one at a time while hand-offs are on.',
     `- Start a job as a background Bash command: \`python3 -I ${shellQuote(script)} run --kind task|review|research [--write]${stop}\` with the brief on stdin. \`task\` is execution; \`review\` and \`research\` are judgment, and crossfeed gives them its strongest Codex model. You are notified when it exits. Never poll, sleep, or read its output early.`,
     '- A brief states the goal, the decisions already made, paths, constraints, the check command and the format of the answer. Codex sees none of this conversation.',
     `- To fix or extend the same work, continue its thread with \`run --resume <job>${stop}\` and only the new instructions.`,
@@ -153,7 +114,6 @@ export function statusLine(a: {
   mode: Mode; u?: number; F?: number; w?: number; accountAhead?: boolean; activeSurplus?: number;
   codexPercent?: number; codexAvailable?: boolean; codexStale?: boolean; P: number; reserve: boolean;
   limits?: { label: string; percent: number; state: BucketState }[];
-  stages?: { count: number; id: string; progress: string };
 }): string {
   if (a.mode === 'off') return 'crossfeed off'
   const parts = [`crossfeed ${a.mode}`]
@@ -172,12 +132,6 @@ export function statusLine(a: {
   else if (a.codexStale) parts.push('codex stale')
   parts.push(waiting ? 'waiting for a reading' : `pressure ${Math.round(a.P * 100) / 100}`)
   if (a.reserve) parts.push('reserve')
-  if (a.stages && a.stages.count > 0) {
-    const { count, id, progress } = a.stages
-    const characters = Array.from(progress)
-    const latest = characters.length > 60 ? characters.slice(0, 59).join('') + '…' : progress
-    parts.push(`codex stages ${count}`, `${id.replace(/[\r\n]+/g, ' ')}: ${latest}`)
-  }
   return parts.join(' · ')
 }
 
@@ -221,18 +175,15 @@ export function reserveNotice(u: number): string {
 }
 
 
-export function limitNotice(a: LimitFact & { fallback: string }): string {
+export function limitNotice(a: LimitFact): string {
   const reset = a.resetsAt === undefined ? undefined : new Date(a.resetsAt).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
-  const advisor = a.fallback && a.family !== undefined && ADVISOR_MODELS.includes(a.family) ? a.family : undefined
-  const advice = advisor ? ` /model ${a.fallback} with /advisor ${advisor} keeps ${a.label} available for key decisions.` : ''
   if (a.state === 'full') {
-    return `crossfeed: ${a.label} weekly limit is used up (${Math.round(a.percent)}% used)${reset ? ` until ${reset}` : ''}.${a.fallback ? ` Subagents that would run on ${a.label} run on ${a.fallback}.` : ' Hand self-contained execution to Codex when it has headroom.'}${advice}`
+    return `crossfeed: ${a.label} weekly limit is used up (${Math.round(a.percent)}% used)${reset ? ` until ${reset}` : ''}. Hand self-contained execution to Codex when it has headroom.`
   }
   const pace = a.line === undefined ? 'ahead of pace' : `an even pace would be ${Math.round(a.line)}%`
-  const tell = advisor ? ` Tell the user once that /model ${a.fallback} with /advisor ${advisor} keeps ${a.label} for key decisions.` : ''
-  return `crossfeed: ${a.label} weekly ${Math.round(a.percent)}% used; ${pace}${reset ? ` (resets ${reset})` : ''}. Keep planning, decisions and review here; hand self-contained execution to Codex.${a.fallback ? ` Crossfeed can hand eligible unpinned Agent calls to Codex or use ${a.fallback} for supported Claude spawns that inherit ${a.label}. The ahead-limit rewrite preserves explicit model requests for this family.${tell}` : ' Subagents that stay on Claude keep their model.'}`
+  return `crossfeed: ${a.label} weekly ${Math.round(a.percent)}% used; ${pace}${reset ? ` (resets ${reset})` : ''}. Keep planning, decisions and review here; hand self-contained execution to Codex.`
 }
 
-export function limitLines(views: { label: string; family?: string; percent: number; line?: number; state: BucketState; ageSeconds: number; subagents: string }[]): string[] {
-  return views.map(view => `${view.label} weekly: ${Math.round(view.percent)}% used, even pace ${view.line === undefined ? 'unknown' : Math.round(view.line) + '%'}, ${view.state}, read ${Math.round(view.ageSeconds)} seconds ago; possible handling for general-purpose subagents inheriting ${view.family ?? view.label.toLowerCase()}: ${view.subagents}`)
+export function limitLines(views: { label: string; percent: number; line?: number; state: BucketState; ageSeconds: number }[]): string[] {
+  return views.map(view => `${view.label} weekly: ${Math.round(view.percent)}% used, even pace ${view.line === undefined ? 'unknown' : Math.round(view.line) + '%'}, ${view.state}, read ${Math.round(view.ageSeconds)} seconds ago`)
 }

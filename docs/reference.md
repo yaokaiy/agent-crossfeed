@@ -1,14 +1,14 @@
 # Reference
 
-Setup and everyday use are in the [README](../README.md). This page covers the commands, the options, the status line, workflow stage internals, the dispatcher script, install details and what crossfeed stores.
+Setup and everyday use are in the [README](../README.md). This page covers the commands, the options, the status line, the dispatcher script, install details and what crossfeed stores.
 
 ## Commands
 
 | Command | Effect |
 | --- | --- |
 | `/crossfeed` or `/crossfeed status` | Claude's all-models pace and state, Codex surplus and headroom, pressure, current main-loop hand-off reasons, the 5-hour short-window state, tier decisions and the last subagent decision |
-| `/crossfeed report` | Summarizes the past seven days of lockouts, locked time and unknown resets, model downgrades, routing decisions, jobs by cause, model and outcome, median job duration, Codex tokens, stopped launches, notices and reminders, first checks by tier, unchecked jobs, and read-result ratings. It also shows agent starts by origin and outcome, breaker outcomes, and wake-ups by trigger. Those three sections appear as unavailable until the ledger has recorded a valid event of one of those kinds. |
-| `/crossfeed always` | this session, hand off eligible tier A and B calls with positive Codex headroom and either a Claude 5-hour reading or an ahead or full limit for the call's model family |
+| `/crossfeed report` | Summarizes the past seven days of five-hour lockouts, routing decisions, jobs, checks, read-result ratings, notices, agent starts and breaker outcomes. |
+| `/crossfeed always` | this session, hand off eligible tier A and B calls with positive Codex headroom and a Claude 5-hour reading |
 | `/crossfeed auto` | back to the default (this session) |
 | `/crossfeed off` | stop steering, keep the record (this session) |
 
@@ -18,32 +18,14 @@ Set them with `/plugin configure agent-crossfeed@agent-crossfeed`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `mode` | `auto` | auto routes on both quotas; always hands off every eligible tier A and B call while Codex has headroom and Claude's 5-hour usage is known (or the call's model limit is ahead or full); off stops steering. |
-| `effort` | `high` | Codex reasoning effort for subagent hand-offs and workflow stages. |
-| `model` | empty | Codex model for subagent hand-offs and workflow stages. Leave empty to use the judgment model for eligible reviews, research and tier B subagent jobs when available, or the Codex default otherwise. |
-| `premiumFallback` | `opus` | Model for subagents moved off a model whose weekly limit is ahead of pace. Leave empty to turn this off. |
+| `mode` | `auto` | auto routes on both quotas; always hands off every eligible tier A and B call while Codex has headroom and Claude's 5-hour usage is known; off stops steering. |
+| `effort` | `high` | Codex reasoning effort for subagent hand-offs. |
+| `model` | empty | Codex model for subagent hand-offs. Leave empty to use the judgment model for eligible reviews, research and tier B subagent jobs when available, or the Codex default otherwise. |
 | `eligibleTypes` | `general-purpose,claude` | Comma-separated subagent types whose briefs can be handed to Codex. |
 | `stretchCalls` | `12` | Counted hands-on main-loop tool calls in one prompt before the one hand-off reminder, sent while hand-offs are on. |
 | `codexStopPercent` | `85` | Stop handing off new work when a long Codex quota window reaches this percentage at its start. The stop rises in step with the time elapsed to 100 at the reset. Use a value greater than 0 and at most 100. |
 | `shedPercent` | `85` | Refuse new background Claude agents and try to stop this conversation's registered background tasks when the 5-hour window reaches this percentage. Use a value greater than 0 and at most 100. |
-| `wake` | `true` | Allow one wake-up prompt per 5-hour window for an idle coordinator with an attached surface. Reloading the plugin or resuming the conversation resets the allowance. Set to false to queue the message for Claude's next eligible main-loop tool result or ordinary prompt. |
-| `approveStages` | `false` | Let crossfeed start Codex with your Codex permissions for marked stages when Claude Code would ask. Explicit denials still apply. |
-| `timeoutMinutes` | `30` | Codex execution time limit in minutes for subagent hand-offs and workflow stages. |
-
-## Workflow stage internals
-
-How to mark a stage and what it returns are in [Workflow stages](workflow-stages.md).
-
-Crossfeed passes a schema to Codex unchanged if it
-meets the strict requirements, including required properties, closed
-objects, and limits on nesting and size. Any other schema goes into the
-brief, and Codex answers under a fixed strict schema with one string
-field, `answer`, that holds the JSON value. Either way crossfeed sends the
-value unchanged for Claude Code to validate against the workflow's schema.
-
-A heartbeat every minute prevents
-Claude Code's 10-minute silence timeout, and each route launches at most
-one Codex job even if the engine retries it.
+| `timeoutMinutes` | `30` | Codex execution time limit in minutes for subagent hand-offs. |
 
 ## Status line
 
@@ -137,14 +119,7 @@ Jobs Claude starts itself use `run`'s defaults of `--effort high` and
 `--timeout 30` unless the command specifies other values. The timeout
 covers Codex execution after the quota check.
 
-`run --slots N` waits in the dispatcher for one of N exclusive locks
-before checking quota. The lock files `slot-1` through `slot-N` are in
-`slots/` under the crossfeed data directory. Workflow stages use
-`--slots 8`, shared by dispatchers with the same data directory. A slot
-is released when its dispatcher exits.
-`run --json` uses stderr for heartbeat and progress records when enabled
-with `--heartbeat SECONDS`. If Codex never started, stdout carries the
-reason in the JSON response. An interrupted JSON job records its thread
+If Codex never started, `run --json` returns the reason. An interrupted JSON job records its thread
 ID if Codex reported it, even during the final workspace snapshot.
 
 Before starting or resuming a job, `run` checks Codex's quota. A window
@@ -170,22 +145,16 @@ before writing its end row. An interrupt before job allocation can end
 verdict comes from the command's exit status, not from the model. `used`
 records whether the result of a successful job was used: `yes`, `partly` or
 `no`. That one is the model's own rating, and a later rating replaces an
-earlier one. `decision` is how the plugin records a routing decision, as
-JSON on standard input. The plugin uses `nudge` to record delivered
-`balance-on`, `balance-off` and `stretch` notices. A refused launch writes
+earlier one. The plugin sends `record` one JSON object per line with a
+`type` of `decision`, `nudge`, `spawn` or `breaker`. Decision and nudge
+payloads can hold up to 16,384 bytes plus the compact `type` field added by the hook.
+Spawn and breaker rows have no byte limit. The command validates each row, appends the
+valid rows under one lock and returns the counts written and skipped.
+A nudge records delivery of a `balance-on`, `balance-off` or `stretch` notice. A refused launch writes
 a `stop` line with its reason before a job directory is created.
 
-`report` counts fresh jobs handed off because of a model limit, the
-account week or Codex surplus. Its “jobs by model” line includes resumes
+`report` groups fresh hand-offs by their recorded cause. Its “jobs by model” line includes resumes
 and groups jobs without a recorded model name under “Codex default.”
-For example, the report test fixture produces these lines:
-
-```
-jobs handed off because of: model limit 1, account week 1, Codex surplus 1
-jobs by model: Codex default 10, custom 2, gpt-6.2-astra 2
-launches stopped at the Codex stop: 1
-nudges: balance on 1, balance off 1, stretch 2
-```
 
 ## Install notes
 
@@ -211,11 +180,6 @@ in the refusal:
 }
 ```
 
-Workflow stages check Bash permission before launch. In Claude Code's auto
-permission mode, a matching allow rule can still return `ask`. Enable
-`approveStages` if you want crossfeed to launch marked stages on that
-verdict.
-
 Do not allow `check` the same way: it runs whatever command you give it.
 
 To try the plugin from a clone for one session:
@@ -230,8 +194,7 @@ To remove it: `claude plugin uninstall agent-crossfeed@agent-crossfeed`.
 
 - If a hook of the plugin throws before it handles a call, the original
   event continues. An Agent hand-off can send a brief on standard input
-  when saving it fails. Workflow stages require saved inputs and either
-  an `allow` verdict or `ask` with `approveStages` enabled.
+  when saving it fails.
 - Codex configuration controls permissions for every job. Crossfeed
   instructs read jobs to leave project files alone and reports any
   edits it detects.
@@ -242,11 +205,10 @@ To remove it: `claude plugin uninstall agent-crossfeed@agent-crossfeed`.
   a line for each subagent routing decision it could record outside `off`
   mode (the call's type and model, the first 100 characters of its
   description and the brief's length, not the brief), finished job, check,
-  rating, lockout, nudge, stopped launch, agent start, breaker outcome and wake-up, the saved
-  briefs and any workflow stage schemas saved with them, each job's brief,
+  rating, lockout, nudge, stopped launch, agent start and breaker outcome, the saved briefs, each job's brief,
   event log (`events.jsonl`), error log (`stderr.log`), state
   (`state.json`) and result (`result.md`), a cache of Claude usage readings
-  (`claude-usage.json`) and the slot lock files (`slots/`). The dispatcher
+  (`claude-usage.json`). The dispatcher
   creates its files so only you can
   read them. A check is recorded by program name,
   without its arguments. Claude Code separately stores registered task IDs,

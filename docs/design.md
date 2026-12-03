@@ -21,10 +21,7 @@ limit on top of the all-model one (Claude Code's `/usage` lists them as
 "Current week (Fable)", for example). That limit can run out days before
 the week resets while the all-model week, the 5-hour window and Codex all
 have room left. Much of what uses it is subagents that never asked for that
-model and inherited it from the main loop. crossfeed watches these limits
-too: while one is being used faster than an even pace, execution goes to
-Codex or to a cheaper Claude model, and the scarce model is kept for
-judgment.
+model and inherited it from the main loop. Crossfeed tracks each model's limit and reminds the coordinator when its family is ahead or full.
 
 ## Goals and non-goals
 
@@ -41,8 +38,6 @@ Goals:
 
 Non-goals:
 
-- It never changes the main loop's model or the advisor setting; it can
-  suggest them. It changes a subagent's model only as section 5 says.
 - No daemon, no database, no MCP server.
 - One executor for now, the Codex CLI.
 - No quota estimates from token counts. Only readings the vendors report.
@@ -58,9 +53,7 @@ Constraints the design works under:
   without a recorded check are counted as unchecked.
 - Quota updates must preserve the prompt cache. Live readings go in
   notices and refusals.
-- A hook fault before admission lets the original event continue. After
-  routing to Codex, a fault fails the stage unless an `auto` stage meets
-  the documented fallback conditions.
+- A hook fault before admission lets the original event continue.
 
 ## The decision
 
@@ -72,8 +65,7 @@ keeps "which model suits this task" apart from "how tight is the budget" (see
 ### 1. Eligibility
 
 The following eligibility and worktree rules apply to main-loop Agent
-hand-offs. Marked workflow stages use the separate admission rules in
-“Workflow stages on Codex.”
+hand-offs.
 
 A call can be redirected only when all of these hold:
 
@@ -82,8 +74,7 @@ A call can be redirected only when all of these hold:
   prompt, tool limits or MCP servers, which a brief does not carry to Codex;
 - its `model` is absent, empty or `inherit`. A call that names a model
   stays on Claude, since the model is often the point of the call (a juror
-  or a skill test on that model). If that model's family is full, the
-  fallback rewrite in section 5 still applies;
+  or a skill test on that model).
 - it is not `isolation: "remote"` and has no `name` (a named agent expects
   follow-up messages);
 - its brief does not contain `mcp__`, `claude-in-chrome`, `computer-use`,
@@ -278,64 +269,30 @@ Only `ahead` and `full` change anything; `unknown` acts like `ok`, since
 there is no evidence that the model is short. The thresholds were chosen by
 replaying three past weeks of one user's logs; they are heuristics.
 
-A subagent call "would run on" a model family when it names a model of
-that family, or names none and the main loop runs on that family.
-
-**Effects while a family is `ahead` or `full`:**
-
-- An eligible subagent call that would run on it, which is one that names
-  no model (section 1), is decided with `P` taken as at least 0.3, so tier
-  B goes to Codex when `g > 0`; tier A keeps its own rule. Only the call's
-  family limit can stand in for a missing 5-hour reading. The all-models
-  week and Codex surplus still need that reading to move a subagent call.
-- A subagent that still starts on Claude runs on the `premiumFallback`
-  model (default `opus`; empty turns this off) when its type is
-  `general-purpose`, `claude`, or `workflow-subagent`, it is not a fork, and
-  either it named no model (or `inherit`) or the family is `full` (a call that names a full
-  model would fail). The fallback must be of a cheaper family (haiku <
-  sonnet < opus < fable) that is not itself `ahead` or `full`; otherwise
-  nothing is rewritten. The list of types is fixed: these types inherit the
-  parent's model, while other types may set their own, which the plugin
-  cannot see, and rewriting those could make them more expensive. The
-  plugin records a rewrite only when the started subagent's model is of
-  the fallback's family; the engine can ignore a rewrite, for example for
-  a resumed agent.
-- When the main loop runs on that family, one notice per session when it
-  becomes `ahead` and one when it becomes `full`, delivered like the
-  notices below. The ahead notice asks Claude to keep planning, decisions
-  and review and hand execution to Codex. The full notice reports that the
-  limit is used up and names the fallback if available or advises handing
-  execution to Codex. With a usable fallback for Fable, Opus or Sonnet,
-  either notice can suggest `/model <fallback>` with `/advisor <family>`.
-  A notice counts as sent only once it is delivered.
-  Both the family notice and the stretch reminder require the main-loop
-  headroom and reserve checks below.
-- After a rate-limit error, if the main loop's family is at 100% on a
-  fresh reading, the ledger gets a lockout record for that limit, once
-  per limit and reset time per session. These records never count as
-  5-hour lockouts.
+When the main loop uses a family that is ahead or full, crossfeed queues
+one notice per state per conversation. It reports the usage and advises
+handing self-contained execution to Codex. Delivery and stretch reminders
+both require the main-loop headroom and reserve checks below.
 
 ### The decision
 
 **Subagents.** An eligible call stays in `off` mode or at zero headroom.
-It also stays without a 5-hour reading unless its family limit is ahead
-or full. Tier C always stays. Mode `always` hands off the remaining calls.
-In `auto`, tier A goes at `g >= 0.5` and tier B at `P >= 0.3`. A burst, the call's
-family limit ahead or full, the all-models week ahead or full, or an
-active Codex surplus can each raise effective pressure to 0.3.
+It also stays without a 5-hour reading. Tier C always stays. Mode `always`
+hands off the remaining calls. In `auto`, tier A goes at `g >= 0.5` and
+tier B at `P >= 0.3`. A burst, the all-models week ahead or full, or
+an active Codex surplus can each raise effective pressure to 0.3.
 
 To attribute a tier B hand-off in `auto`, crossfeed asks whether pressure
 and the burst alone would have handed it off, keeping the usual 5-hour
 reading requirement. If the call would have stayed, the first applicable
-cause is `limit`, `account-week` or `codex-surplus`, in that order.
+cause is `account-week` or `codex-surplus`, in that order.
 The command passes it as `--cause`. Other hand-offs have no recorded cause.
 
 **Background admission.** Outside `off`, crossfeed refreshes Claude usage at
-every agent start. It evaluates a declared workflow stage first. It refuses
+every agent start. It refuses
 background Claude starts, including workflow agents and descendants of
 background work, while the 5-hour window is short. Synchronous
-starts in the main loop's foreground chain can still run. Admitted starts
-then follow the model rule in section 5.
+starts in the main loop's foreground chain can still run.
 A short-window refusal explains how the coordinator can resume the workflow after reset.
 
 The window is short at `shedPercent` (default 85%), or when rising usage
@@ -343,21 +300,16 @@ measured over at least 10 minutes would fill it within 15 minutes and
 before its reset. A reading expires at its reset, or after 10 minutes
 when the reset is unknown.
 
-**Breaker and wake-up.** At the first reading at or above the shed line,
+**Breaker.** At the first reading at or above the shed line,
 the breaker selects the tasks this conversation has already registered and
 tries to stop them with TaskStop. It checks TaskStop permission, reports
 explicit denials and retries those tasks on later readings at or above the
-line. The first qualifying pace reading queues a warning. A pace crossing
-while the conversation has a registered task, or a confirmed stop or a
-reported denial, can submit one wake-up prompt per window to an idle
-coordinator with an attached surface. The allowance is kept in memory, so
-a plugin reload or a resumed conversation starts it over. Breaker messages
-name stopped tasks or denied stops and give the `resumeFromRunId`
-instruction for each stopped workflow with a known run ID. Other wake-up
-messages are queued for the next eligible main-loop tool result or
-ordinary prompt and, with `wake` on, shown in a toast. Set `wake` to false
-to queue the messages only. Mode `off` disables admission protection,
-stops and wake-ups.
+line. The first qualifying pace reading queues a warning. A pace crossing with
+registered tasks includes a reminder to leave a hand-off note once per window. A confirmed
+stop or denial queues a message naming the task and the outcome. A stopped
+workflow with a known run ID includes instructions for `resumeFromRunId`.
+Claude receives these messages on the next eligible main-loop tool result
+or ordinary prompt. Mode `off` disables this protection.
 
 **Main loop.** Hand-offs are on with `g >= 0.5`, steering enabled, no
 5-hour reading at or above 90%, and at least one of these reasons:
@@ -373,7 +325,7 @@ can still turn on main-loop hand-offs. The status line marks the all-models
 week `ahead` for both ahead and full, and shows the active Codex surplus
 rounded down to whole points. `/crossfeed status` shows the account-week
 state and pace, surplus or reason it is unavailable, and current hand-off
-reasons. It evaluates the tier lines for the main model's family.
+reasons. The tier lines show the current subagent routing decision.
 
 The pressure and family notices use their own reasons. An all-models
 week ahead or full, active surplus or `always` produces a balance-on
@@ -442,97 +394,7 @@ checked to be absent from the brief.
 
 The system-prompt section depends only on the script path and configured
 stop in `auto` and `always`. In `off` the hook omits it. Live readings
-appear in refusals and notices. The section explains the workflow stage
-contract and advises launching heavy workflows one at a time while
-hand-offs are on.
-
-## Workflow stages on Codex
-
-A `workflow-subagent` can declare a stage in the raw prompt passed to
-`agent()`. Use exactly one fenced `crossfeed-stage` block containing a JSON
-object with `v` set to 1 and a nonempty string `id`. `executor` is `auto`
-by default and also accepts `codex`. `kind` is `review` by default and also
-accepts `research` and `task`. The optional `schema` object is the JSON
-Schema supplied to `agent()` and is required by `executor: codex`.
-An invalid or duplicate block refuses the start. Admission in `off`
-passes through. The contract opens with at least three backticks and no
-more than three leading spaces. The info string starts with
-`crossfeed-stage` and contains no backticks. The closing fence has at least
-as many backticks and permits trailing spaces and tabs. The parser accepts
-LF, CRLF and CR line endings and skips other fenced code blocks.
-
-Crossfeed considers a Codex route for `executor: codex`, or for `auto` if
-the Claude window is short or the subagent decision would hand off the
-tier now. A `task` uses tier A. A `review` or `research` uses tier B.
-Every route needs a session directory, known positive Codex headroom and a saved
-brief (the prompt with the block removed). Concurrent stage admissions that
-need fresh quota await the same probe. Crossfeed saves a strict-compatible schema
-through the same `stash` command. It asks `$.tool.check` for the session's Bash verdict
-on the exact `python3 -I <script> run ...` command. An `allow` admits the
-route. An `ask` admits it when the user enables `approveStages` (off by
-default). A `deny` always blocks the route. A failed prerequisite
-returns `auto` to ordinary admission and refuses `executor: codex`.
-An `ask` refusal names the option and the Bash rule for use outside
-Claude Code's auto permission mode.
-
-At admission the hook appends an issued route marker to the agent's
-prompt. `turn.start` finds that marker in the harness text and associates
-the route with the agent ID before the first `turn.step`. The streaming
-step hook starts the exact dispatcher argv with `$.process.spawn` and
-passes `--slots 8 --heartbeat 60`. The dispatcher waits for a slot before
-quota preflight. Claude Code aborts and retries a workflow step after 10
-minutes without output. The dispatcher emits a heartbeat every minute,
-including during the slot wait. It also reports completed commands,
-searches, file changes, and MCP tool calls. The hook streams these as
-thinking and places the answer in the next block. While a stage runs on
-Codex, the `/workflows` panel shows it as an idle agent under its Claude
-model. The status line counts active stage dispatchers, including those
-waiting for a slot, and shows the latest reported action among them or
-`started` if none has reported an action. A route launches once.
-A retry under a new agent ID gets a failure response and the original
-agent supplies the outcome row.
-Stages use the user's Codex permissions. A `task` gets `--write` and
-may edit files in place. Worktree-isolated stages use ordinary admission
-for `auto`, and an explicit Codex request is refused because the dispatcher
-runs in the session checkout. A `review` or `research` is a read job and the brief
-instructs Codex to leave project files alone. Leave stages that need
-Claude-only MCP tools, skills, or agent types unmarked. The hook reads the
-complete `result.md` and returns the text with the result path and Codex's
-reported edits. A text `task` answer also includes the workspace
-comparison and flags a HEAD change when detected. A structured `task`
-returns the schema value through `agent()` and keeps the comparison in the
-job record. Read stages take no snapshot. A reported Codex edit yields a
-warning in the text answer or a toast for a structured answer. The stage
-row records the number of those edits.
-
-For a structured stage the hook passes the original schema to Codex
-when it meets the strict subset. That subset requires an object at the
-root, required properties and closed objects at every object node,
-supported keywords, and references local to the schema's `$defs`. It
-allows five levels of nesting, 100 object properties, 250 enum values
-and 15,000 characters of serialized schema in total. For
-other schemas the hook includes the schema in the brief and passes a
-fixed strict schema with one string field, `answer`, which holds the JSON
-value as text, the way tool-call arguments travel. The hook parses the
-whole final message (and, when wrapped, the `answer` text) as JSON, with
-no search through prose or Markdown, and sends the value unchanged in one
-`StructuredOutput` call.
-Claude Code validates against the workflow's schema. Successful stages
-request zero Claude model steps. Workflows that expose only a placeholder
-prompt cannot declare stages.
-
-An `auto` stage can fall back to Claude when the window is open, the
-dispatcher confirms Codex never started, and the hook has yielded
-nothing. Edit and snapshot reporting is independent of this decision.
-This rule also applies if the step hook faults or the engine calls it
-again. A dispatcher failure after launch, a missing JSON
-answer, or a new step after `StructuredOutput` fails the stage. A
-structured stage keeps answering without the tool so `agent()` raises
-after the engine's nudge. A text stage returns the failure message.
-On cancellation, the engine stops the
-process tree and the dispatcher's exit releases the slot. The per-start
-outcomes `stage-codex`, `stage-fallback` and `stage-failed` appear in the report.
-
+appear in refusals and notices.
 ## The dispatcher
 
 `scripts/crossfeed.py` is one Python file with no third-party dependencies.
@@ -556,14 +418,7 @@ plugin.
   `not-started` with the reason in the machine response.
 - **Permissions.** Fresh and resumed jobs use the user's Codex
   configuration. Crossfeed passes no sandbox or approval flags.
-  Workspace writes are a setup prerequisite because `codex exec`
-  defaults to read-only. If you use a named Codex permissions profile,
-  enable workspace writes and any needed network access in that profile.
-  Otherwise, set or update the top-level `sandbox_mode =
-  "workspace-write"` in `~/.codex/config.toml`. If you use the legacy
-  `sandbox_mode = "workspace-write"` setting, enable network access by
-  setting `network_access = true` in the existing
-  `[sandbox_workspace_write]` table or creating that table once.
+  See the [quick start](../README.md#quick-start) to configure workspace writes and network access.
 - **Project instructions.** Every job, including a resume, sets
   `project_doc_fallback_filenames=["CLAUDE.md"]` so Codex can use the
   project's Claude instructions when its usual instruction file is absent.
@@ -599,11 +454,6 @@ plugin.
   the reason, records it and exits 75. The plugin uses 85 for an invalid
   `codexStopPercent` and includes the flag in every suggested `run`
   command, including resumes, when the configured value differs from 85.
-- **Slots.** `run --slots N` takes a positive integer. The dispatcher
-  waits before quota preflight for an exclusive lock on one of `slot-1`
-  through `slot-N` in the data directory's private `slots/` folder. It
-  holds the lock until exit. Workflow stage dispatchers sharing a data
-  directory use the same eight slots.
 - **Time limit.** 30 minutes by default for Codex execution after the
   quota check. During an allocated job, a timeout or a handled SIGINT,
   SIGTERM or SIGHUP stops the Codex process group if it started. The job
@@ -625,13 +475,7 @@ plugin.
   Job rows record `write` and a legacy `sandbox` label for the role so
   0.5.0 readers can count and resume jobs.
   A preflight refusal has status `not-started` with an `error` reason,
-  null `id` and `result_path`, and an empty `result`. Stderr carries the
-  heartbeat and progress records. Human summaries stay in CLI mode.
-  With `--json`, `--heartbeat SECONDS` sends a line to stderr at each
-  interval from the slot wait through completion. The interval is a
-  positive integer. The flag also streams one stderr line per completed
-  command, web search, file change, or MCP tool call, with up to 200
-  characters of text per line.
+  null `id` and `result_path`, and an empty `result`.
 - **Failures are told apart.** Codex's own usage-limit message gives exit
   code 75 and a line telling the model to do the work itself; hand-offs stop
   once a later quota reading reports the limit. Any other failure of a Codex
@@ -649,7 +493,7 @@ plugin.
   outcome intact. Human-readable output lists up to 10 paths per line.
 - **Ledger.** `ledger.jsonl` in the data directory, append-only, written
   under a file lock: one line when a job ends, one per check, one per
-  lockout, one per subagent moved to a cheaper model (`downgrade`), one per
+  five-hour lockout, one per
   subagent call the plugin decides unless the mode is `off` (`decision`: the
   call's type and model, the first 100 characters of its description, the
   brief's length, the tier, the outcome and its reason, and the readings it
@@ -660,8 +504,7 @@ plugin.
   and, when `--session` is omitted, the session in `CLAUDE_CODE_SESSION_ID`.
   A job's line is written when it ends, so a running job is not linked yet.
   A hand-off whose brief could not be saved, or whose command `run` rejected
-  before it started a job, has no link. A lockout written with
-  `--bucket <label>` is a model-limit lockout. `lockout --last` prints the
+  before it started a job, has no link. `lockout --last` prints the
   reset time of the newest 5-hour lockout that has one. `run --cause
   <word>` stores why a job was handed off.
   Decisions include `account_week` (percent, even-pace line and state) and
@@ -675,11 +518,11 @@ plugin.
   without passing a new model flag.
   A `stop` line records the session, kind, tier, prior job on a resume,
   reason and longest counted weekly window's use when available. The
-  plugin sends `nudge` a JSON object on standard input for each delivered
+  plugin sends `record` a JSON line of type `nudge` for each delivered
   `balance-on`, `balance-off` or `stretch`. The line records the session,
   kind, reasons and the call count (null for balance notices). Writes are
   best effort on both prompt and tool-result delivery.
-  Agent starts, breaker outcomes and wake-ups use a shared batch writer.
+  The same command accepts routing decisions, agent starts and breaker outcomes.
 - **Claude usage.** `claude-usage` reads model-scoped weekly limits as
   section 5 says. It finds Claude Code through `$CROSSFEED_CLAUDE`, then
   `PATH`, then `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
@@ -730,12 +573,9 @@ adapter for another host can reuse the rest.
 
 The main agent starts ordinary hand-offs as background shell commands.
 They belong to Claude Code's task tracking and survive a plugin reload.
-The hook starts declared workflow stages after the permission check, and
-their processes belong to the workflow step.
 
 If a hook throws, it logs the failure. A hook fault before admission lets
-the original event continue. After routing to Codex, a fault fails the
-stage unless an `auto` stage meets the documented fallback conditions.
+the original event continue.
 
 ## How to tell whether it works
 
@@ -752,16 +592,10 @@ stage unless an `auto` stage meets the documented fallback conditions.
   Codex and of those how many are linked by their saved brief to a job that
   has ended, and how many stayed on Claude (eligible calls it did not hand
   off, including any that another hook refused afterwards);
-- **agent starts** by origin and outcome, including Codex stage outcomes,
-  **breaker stops** and **wake-ups**.
-  These counts are unavailable on ledgers without the new rows;
+- **agent starts** by origin and outcome, and **breaker stops**. These counts are unavailable until background events have been recorded.
 - **read job results used**: how many successful read jobs the model
   rated as used, partly used or not used, and how many it did not rate;
-- **model limits**: lockouts per limit and the time from each to its reset,
-  plus subagents moved to a cheaper model.
-- **jobs handed off because of** a model limit, account week or Codex
-  surplus. Only fresh jobs count. A resume inherits the cause. JSON keeps
-  `limit_jobs` and adds `account_week_jobs` and `codex_surplus_jobs`.
+- **jobs handed off by cause**, including the all-models week and Codex surplus. Only fresh jobs count. A resume inherits the cause.
 - **jobs by model** counts all recorded jobs, including resumes. A missing
   model name counts under `Codex default`.
 - **launches stopped at the Codex stop** counts guard refusals. These
@@ -771,7 +605,7 @@ stage unless an `auto` stage meets the documented fallback conditions.
 
 Compare a week with crossfeed against a week without. Time locked out
 should fall; most checked jobs should pass their first check in each tier;
-Codex weekly use should stay under the stop percentage. If one tier's pass
+Codex weekly use should stay below the stop calculated at the time of each reading. If one tier's pass
 rate is clearly lower than the other's, its rules are wrong for your work:
 change the options or open an issue with the numbers.
 
@@ -798,8 +632,7 @@ change the options or open an issue with the numbers.
   poor result.
 - Claude's reading comes from its last API response and Codex's from its
   app server, with a session-log fallback. Unknown Codex headroom blocks
-  hand-offs to Codex. Without a 5-hour reading, an ahead or full call-family
-  limit can still permit subagent routing. Weekly signals or `always`
+  hand-offs to Codex. A subagent hand-off also requires a five-hour reading. Weekly signals or `always`
   can still prompt main-loop hand-offs with sufficient headroom.
   Standalone `run` proceeds on unknown quota.
 - Calls are counted per session. Subagents started from two sessions at
@@ -812,10 +645,6 @@ change the options or open an issue with the numbers.
   in that text makes the reading fail (no limit is acted on) until the
   parser is updated. A feature request to expose these limits to plugins
   would remove the parser.
-- The main loop's own use of a scarce model is most of it. The plugin only
-  asks the model to hand off execution and suggests `/model` and
-  `/advisor`; the user decides. Whether advisor calls count toward the
-  advised model's weekly limit has not been measured.
 - A Claude lockout interrupts the conversation. Hand-offs move individual
   tasks while Claude can still coordinate and review them.
 
