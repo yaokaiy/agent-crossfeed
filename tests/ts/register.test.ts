@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { AgentSpawnInput, On, ProcessRunResult, SessionRateLimit } from 'claude-code'
+import type { AgentSpawnInput, On, ProcessRunResult, SessionContextBreakdown, SessionUsageArgs, SessionRateLimit } from 'claude-code'
 import type { BackgroundRow } from '../../hooks/core'
 import type { BackgroundState } from '../../types'
 
@@ -24,7 +24,10 @@ function setup(on: On) {
     model: 'opus', failModel: false, claudeUsage: processResult(JSON.stringify({ source: 'usage', age_s: 0, error: null, buckets: [] })),
     usageProcesses: [] as { argv: readonly string[]; timeout?: number }[],
     spawns: [] as AgentSpawnInput[], denySpawn: false,
-    failUsage: false,
+    failUsage: false, contextTokens: undefined as unknown,
+    usageArgs: [] as SessionUsageArgs[], contextFailure: '' as '' | 'deny' | 'throw',
+    breakdown: undefined as Partial<SessionContextBreakdown> | undefined, breakdownGate: undefined as Promise<void> | undefined,
+    breakdownFailure: '' as '' | 'deny' | 'throw',
     now: BASE, quota: processResult(JSON.stringify(QUOTA)), rejectProcess: false, failClock: false,
     usage: [] as SessionRateLimit[], cwd: CWD, failCwd: false,
     lockout: processResult('{"reset_at":null}'), processFailure: '',
@@ -38,7 +41,8 @@ function setup(on: On) {
     decisions: [] as { argv: readonly string[]; timeout?: number; stdin?: string }[], decisionsDone: 0,
     decisionGate: undefined as Promise<void> | undefined, decisionFailure: '' as '' | 'throw' | 'deny' | 'nonzero' | 'opaque',
     nudges: [] as { argv: readonly string[]; timeout?: number; stdin?: string }[],
-    nudgeGate: undefined as Promise<void> | undefined, nudgeFailure: '' as '' | 'throw' | 'nonzero' | 'deny',
+    writtenNudges: [] as Record<string, unknown>[],
+    nudgeGate: undefined as Promise<void> | undefined, nudgeFailure: '' as '' | 'throw' | 'nonzero' | 'deny' | 'skipped',
     decisionsDoneAtAgent: [] as number[], atAgent: undefined as (() => void) | undefined,
     stashGate: undefined as Promise<void> | undefined, sequence: [] as string[],
     quotaGate: undefined as Promise<void> | undefined, throwAgent: false,
@@ -67,15 +71,22 @@ function setup(on: On) {
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
   on('session.measure', (_$, e) => ({ changed: e.changed }))
-  on('session.usage', async () => {
+  on('session.usage', async (_$, args) => {
+    world.usageArgs.push(args)
+    if (args.breakdown) await world.breakdownGate
+    const failure = args.breakdown ? world.breakdownFailure : world.contextFailure
+    if (failure === 'deny') return { deny: 'unavailable' }
+    if (failure === 'throw') throw new Error('usage unavailable')
     // The reply carries the usage as it was when the read was asked for, even if it is held.
+    const tokens = world.contextTokens as number | undefined
+    const breakdown = args.breakdown ? world.breakdown as SessionContextBreakdown : undefined
     const rateLimits = world.usage
     world.usageReads += 1
     if (world.usageReads === world.holdUsageReadAt) {
       world.usageHeld = true
       await world.usageReadGate
     }
-    return { value: { startedAt: BASE, context: { window: 200000 }, rateLimits } }
+    return { value: { startedAt: BASE, context: { window: 200000, tokens, breakdown }, rateLimits } }
   })
   on('session.cwd', () => world.failCwd ? { deny: 'cwd unavailable' } : { value: world.cwd })
   on('session.model', async () => {
@@ -127,7 +138,9 @@ function setup(on: On) {
       world.nudges.push({ argv: e.argv, timeout: e.init?.timeoutMs, stdin: e.init?.stdin })
       await world.nudgeGate
       if (world.nudgeFailure === 'throw') throw Object.create(null)
+      if (world.nudgeFailure === 'skipped') return { value: processResult('{"written":0,"skipped":1}') }
       if (world.nudgeFailure === 'deny') return { deny: 'ledger unavailable' }
+      if (!world.nudgeFailure) world.writtenNudges.push(JSON.parse(e.init!.stdin!))
       return { value: processResult('{"written":1,"skipped":0}', world.nudgeFailure === 'nonzero' ? 2 : 0) }
     }
     if (kind === 'decision') {
@@ -1327,11 +1340,13 @@ test('stretch waits for its nudge record and retains its session across clear', 
   const tool = $.tool.call({ tool: 'Bash', command: 'true' }).then(result => { done = true; return result })
   await waitForBackground(() => !!world.nudges.length)
   expect(done).toBe(false)
-  await $.session.end({ reason: 'clear', sessionId: 'test-session', resume: { id: 'test-session' } })
+  const clear = $.session.end({ reason: 'clear', sessionId: 'test-session', resume: { id: 'test-session' } })
   release()
+  await clear
   expect((await tool).context?.some(note => note.includes('1 main-loop tool calls'))).toBe(true)
   expect(world.nudges.map(call => JSON.parse(call.stdin!))).toEqual([
-    { type: 'nudge', session: 'test-session', kind: 'stretch', reasons: ['pressure'], calls: 1 },
+    { type: 'nudge', session: 'test-session', kind: 'stretch', reasons: ['pressure'], calls: 1, context: null, seq: 1 },
+    { type: 'nudge', session: 'test-session', kind: 'stretch-end', calls: 1, reminders: 1 },
   ])
 })
 
@@ -1393,7 +1408,7 @@ test('a tool finishing after clear leaves the new conversation’s notices and c
   expect(world.nudges.length).toBe(0)
   await $.tool.call(bash)
   expect(world.nudges.map(call => JSON.parse(call.stdin!))).toEqual([
-    { type: 'nudge', session: 'new-session', kind: 'stretch', reasons: ['pressure'], calls: 1 },
+    { type: 'nudge', session: 'new-session', kind: 'stretch', reasons: ['pressure'], calls: 1, context: null, seq: 1 },
   ])
 })
 
@@ -1580,4 +1595,356 @@ test('the row queue uses one writer and drops the oldest entries above 500', asy
   expect(batch[499]).toEqual(expect.objectContaining({ model: 'test-503' }))
   expect(world.maxWriters).toBe(1)
   expect(world.logs.some(log => log.includes('dropped 3 oldest rows'))).toBe(true)
+})
+
+const BASH = { tool: 'Bash' as const, command: 'true' }
+const PROMPT = { text: 'Continue', origin: ORIGIN, wait: false }
+const PRESSURE_85 = 'crossfeed: Claude 5h 85%; pressure 0.5. Hand self-contained implementation, research and review work to Codex when it has headroom.'
+const LIMIT_62 = 'crossfeed: Fable weekly 62% used; an even pace would be 36% (resets 2026-11-21 20:00 UTC). Keep planning, decisions and review here; hand self-contained execution to Codex.'
+
+test('P1 unknown context keeps the pressure reminder', async ($, on) => {
+  const world = setup(on)
+  await start($)
+  await measure($, world, 85)
+  for (let i = 1; i < 12; i++) {
+    expect((await $.tool.call(BASH)).context?.join(' ')).not.toContain('main-loop tool calls')
+  }
+  const reminder = (await $.tool.call(BASH)).context?.[1]
+  expect(reminder).toContain('12 main-loop tool calls since the last user prompt; Claude 5h 85%. Hand-offs are on (pressure).')
+  expect(reminder).toContain('run --kind task')
+})
+
+test('P2 context size preserves the Agent refusal and decision', async ($, on) => {
+  const world = setup(on)
+  await start($)
+  await measure($, world, 5)
+  const first = await $.tool.call(AGENT)
+  expect(first.deny).toContain('run this on Codex')
+  world.contextTokens = 250000
+  expect((await $.tool.call(AGENT)).deny).toBe(first.deny)
+  expect(decisions(world).length).toBe(2)
+  expect(decisions(world)[1]).toEqual(decisions(world)[0])
+})
+
+test('P3a pressure precedes the model-limit notice', async ($, on) => {
+  const world = scarce(on)
+  world.contextTokens = 120000
+  await start($)
+  await measure($, world, 85)
+  expect((await $.prompt.submit(PROMPT)).context).toEqual([PRESSURE_85, LIMIT_62])
+})
+
+test('P3b reserve is the only notice at 90 percent', async ($, on) => {
+  const world = scarce(on)
+  world.contextTokens = 120000
+  await start($)
+  await measure($, world, 90)
+  expect((await $.prompt.submit(PROMPT)).context).toEqual([
+    'crossfeed: Claude 5h 90%; reserve. Please finish the current step, keep a hand-off note and start no new autonomous work.',
+  ])
+})
+
+for (const path of ['prompt', 'tool']) {
+  test(`P4 ${path} context read leaves measured limits and probes alone`, async ($, on) => {
+    const world = scarce(on)
+    world.contextTokens = 120000
+    await start($)
+    await measure($, world, 85)
+    const measured = world.usage
+    world.usage = [{ kind: 'five_hour', percentUsed: 99, resetsAt: RESET }]
+    const notes = path === 'prompt' ? (await $.prompt.submit(PROMPT)).context : (await $.tool.call(BASH)).context?.slice(1)
+    expect(notes).toEqual([PRESSURE_85, LIMIT_62])
+    expect((await command($, 'status')).text).toContain('claude 5h 85%')
+    world.usage = measured
+    expect((await $.tool.call(AGENT)).deny).toContain('Claude 5h 85%')
+    expect(decisions(world)[0]?.handed_off).toBe(true)
+    expect(world.usageProcesses.length).toBe(1)
+    expect(world.processes.filter(p => p.argv[3] === 'quota').length).toBe(1)
+  })
+}
+
+function nudgeRows(world: ReturnType<typeof setup>) {
+  return world.nudges.map(call => JSON.parse(call.stdin!) as Record<string, unknown>)
+}
+
+function summaries(world: ReturnType<typeof setup>) {
+  return world.usageArgs.filter(args => args.breakdown === 'summary').length
+}
+
+const NOTE_200 = (k: number) => `crossfeed: the context is about ${k}k tokens, and each main-loop request re-reads all of it. Saving the current item's state when it finishes and asking the user to /clear lets the next item start in a fresh conversation.`
+const NOTE_300 = (k: number, estimate = 'Automatic compaction drops detail when it runs.') => `crossfeed: the context is about ${k}k tokens. ${estimate} Recording in-flight work in the project's state file or notes now preserves it across compaction.`
+
+for (const gate of ['off', 'reserve', 'headroom', 'subagent', '89 percent']) {
+  test(`A5 reminder gates: ${gate}`, async ($, on) => {
+    const world = setup(on)
+    if (gate === 'headroom') world.quota = processResult(JSON.stringify({ ...QUOTA, limit_reached: true }))
+    await start($)
+    await measure($, world, gate === 'reserve' ? 90 : gate === '89 percent' ? 89 : 20)
+    if (gate === 'off') await command($, 'off')
+    world.contextTokens = 200000
+    const before = world.usageReads
+    const reminders = []
+    for (let i = 1; i <= 12; i++) {
+      const result = await $.tool.call(gate === 'subagent' ? { ...BASH, agentId: 'child' } : BASH)
+      if (result.context?.some(text => text.includes('main-loop tool calls'))) reminders.push(i)
+    }
+    expect(reminders).toEqual(gate === '89 percent' ? [12] : [])
+    expect(nudgeRows(world).filter(row => row.kind === 'stretch').length).toBe(reminders.length)
+    expect(nudgeRows(world).filter(row => row.kind === 'context').length).toBe(gate === 'off' || gate === 'subagent' ? 0 : 1)
+    expect(world.usageReads - before).toBe(gate === 'subagent' ? 0 : 12)
+  })
+}
+
+test('A7 tier boundaries and rearming', async ($, on) => {
+  const world = setup(on)
+  await start($)
+  for (const [size, expected] of [
+    [100000, []], [199999, []], [210000, [NOTE_200(210)]], [150000, []], [210000, []],
+    [320000, [NOTE_300(320)]], [320000, []], [250000, []], [149999, []],
+    [200000, [NOTE_200(200)]], [299999, []], [300000, [NOTE_300(300)]],
+  ] as const) {
+    world.contextTokens = size
+    expect((await $.prompt.submit(PROMPT)).context ?? []).toEqual(expected)
+  }
+  expect(summaries(world)).toBe(2)
+  // Both session boundaries restore both tiers. Starting high marks the lower one sent.
+  for (const reason of ['clear', 'resume'] as const) {
+    await $.session.end({ sessionId: world.sessionId, resume: { id: world.sessionId }, reason })
+    world.sessionId = `after-${reason}`
+    world.contextTokens = 320000
+    expect((await $.prompt.submit(PROMPT)).context).toEqual([NOTE_300(320)])
+    world.contextTokens = 250000
+    expect((await $.prompt.submit(PROMPT)).context ?? []).toEqual([])
+  }
+})
+
+test('A7 rearming while off', async ($, on) => {
+  const world = setup(on)
+  await start($)
+  world.contextTokens = 210000
+  expect((await $.prompt.submit(PROMPT)).context).toEqual([NOTE_200(210)])
+  await command($, 'off')
+  for (const size of [140000, 320000, 210000]) {
+    world.contextTokens = size
+    expect((await $.prompt.submit(PROMPT)).context ?? []).toEqual([])
+  }
+  expect(summaries(world)).toBe(0)
+  await command($, 'auto')
+  expect((await $.prompt.submit(PROMPT)).context).toEqual([NOTE_200(210)])
+})
+
+for (const estimate of ['enabled', 'disabled', 'missing', 'zero', 'throw', 'deny']) {
+  test(`A7 uncounted tool breakdown: ${estimate}`, async ($, on) => {
+    const world = setup(on)
+    await start($)
+    world.breakdown = estimate === 'missing' ? undefined : {
+      isAutoCompactEnabled: estimate !== 'disabled', autoCompactThreshold: estimate === 'zero' ? 0 : 367999,
+    }
+    if (estimate === 'throw' || estimate === 'deny') world.breakdownFailure = estimate
+    world.contextTokens = 180000
+    await $.tool.call(WORKFLOW)
+    expect(summaries(world)).toBe(0)
+    world.contextTokens = 320000
+    const expected = NOTE_300(320, estimate === 'enabled' ? 'Automatic compaction runs at about 367k tokens and drops detail.' : undefined)
+    expect((await $.tool.call(WORKFLOW)).context).toEqual([expected])
+    expect((await $.tool.call(WORKFLOW)).context ?? []).toEqual([])
+    expect(summaries(world)).toBe(1)
+  })
+}
+
+for (const during of ['overlap', 'clear', 'off']) {
+  test(`A7 held breakdown: ${during}`, async ($, on) => {
+    const world = setup(on)
+    await start($)
+    world.contextTokens = 320000
+    let release!: () => void
+    world.breakdownGate = new Promise(resolve => { release = resolve })
+    const first = $.tool.call(BASH)
+    await waitForBackground(() => summaries(world) === 1)
+    if (during === 'clear') await $.session.end({ reason: 'clear', sessionId: world.sessionId, resume: { id: world.sessionId } })
+    if (during === 'off') await command($, 'off')
+    if (during === 'overlap') expect((await $.tool.call(BASH)).context).toEqual(['existing tool context'])
+    release()
+    expect((await first).context).toEqual(during === 'overlap' ? ['existing tool context', NOTE_300(320)] : ['existing tool context'])
+    expect(summaries(world)).toBe(1)
+    expect(nudgeRows(world).length).toBe(during === 'overlap' ? 1 : 0)
+    if (during === 'off') {
+      await command($, 'auto')
+      expect((await $.prompt.submit(PROMPT)).context).toEqual([NOTE_300(320)])
+    }
+  })
+}
+
+test('A8 delivery and message end rows', async ($, on) => {
+  const world = setup(on)
+  await start($)
+  await measure($, world, 20)
+  world.contextTokens = 200000.6
+  for (let i = 0; i < 12; i++) await $.tool.call(BASH)
+  const before = world.usageReads
+  await $.prompt.submit({ ...PROMPT, isMeta: true })
+  await $.prompt.submit({ ...PROMPT, command: { name: 'help', args: '' } })
+  expect(world.usageReads).toBe(before)
+  for (let i = 0; i < 13; i++) await $.tool.call(BASH)
+  world.contextTokens = 320000
+  await $.prompt.submit(PROMPT)
+  await $.prompt.submit(PROMPT)
+  const base = { type: 'nudge', session: world.sessionId }
+  const stretch = { ...base, kind: 'stretch', reasons: [], context: 200001 }
+  expect(nudgeRows(world)).toEqual([
+    { ...base, kind: 'context', tier: 200000, context: 200001 },
+    { ...stretch, calls: 12, seq: 1 }, { ...stretch, calls: 24, seq: 2 },
+    { ...base, kind: 'stretch-end', calls: 25, reminders: 2 },
+    { ...base, kind: 'context', tier: 300000, context: 320000 },
+  ])
+})
+
+for (const reason of ['logout', 'prompt_input_exit', 'other'] as const) {
+  test(`A8 awaited session end: ${reason}`, { options: { stretchCalls: 1 } }, async ($, on) => {
+    const world = setup(on)
+    await start($)
+    await $.tool.call(BASH)
+    const event = { reason, sessionId: world.sessionId, resume: { id: world.sessionId } }
+    world.sessionId = 'new-session'
+    let release!: () => void
+    world.nudgeGate = new Promise(resolve => { release = resolve })
+    let done = false
+    const end = $.session.end(event).then(() => { done = true })
+    await waitForBackground(() => world.nudges.length === 2)
+    expect(done).toBe(false)
+    expect(world.nudges[1]?.timeout).toBe(5000)
+    release()
+    await end
+    await $.session.end(event)
+    expect(nudgeRows(world).slice(1)).toEqual([{ type: 'nudge', session: 'test-session', kind: 'stretch-end', calls: 1, reminders: 1 }])
+  })
+}
+
+test('A8 nonblocking prompt end and skipped write', { options: { stretchCalls: 1 } }, async ($, on) => {
+  const world = setup(on)
+  await start($)
+  await $.tool.call(BASH)
+  let release!: () => void
+  world.nudgeGate = new Promise(resolve => { release = resolve })
+  world.nudgeFailure = 'skipped'
+  let done = false
+  const prompt = $.prompt.submit(PROMPT).then(() => { done = true })
+  try {
+    await waitForBackground(() => world.nudges.length === 2 && done)
+  } finally { release() }
+  await prompt
+  await waitForBackground(() => world.logs.includes('crossfeed: nudge record skipped'))
+})
+
+for (const value of [undefined, 0, -5, NaN, Infinity, '200000', 'deny', 'throw']) {
+  test(`A10 unknown context: ${String(value)}`, async ($, on) => {
+    const world = setup(on)
+    await start($)
+    await measure($, world, 20)
+    world.contextTokens = value
+    if (value === 'deny' || value === 'throw') world.contextFailure = value
+    const prompt = { ...PROMPT, context: ['existing prompt context'] }
+    expect((await $.prompt.submit(prompt)).context).toEqual(prompt.context)
+    for (let i = 1; i <= 12; i++) {
+      const result = await $.tool.call(BASH)
+      expect(result.result).toEqual({ stdout: 'ok', stderr: '', interrupted: false })
+      expect(result.context?.[0]).toBe('existing tool context')
+      expect(result.context?.length).toBe(i === 12 ? 2 : 1)
+      if (i === 12) expect(result.context?.[1]).toContain('last user prompt. Hand-offs are on (context)')
+    }
+    expect(nudgeRows(world)).toEqual([{ type: 'nudge', session: world.sessionId, kind: 'stretch', reasons: [], calls: 12, context: null, seq: 1 }])
+    expect(summaries(world)).toBe(0)
+  })
+}
+
+test('A7 context follows existing tool notices', { options: { stretchCalls: 1 } }, async ($, on) => {
+  const world = scarce(on)
+  await start($)
+  await measure($, world, 85)
+  world.contextTokens = 210000
+  const notes = (await $.tool.call(BASH)).context ?? []
+  expect(notes.slice(0, 3)).toEqual(['existing tool context', PRESSURE_85, LIMIT_62])
+  expect(notes[3]).toContain('Hand-offs are on (pressure, limit)')
+  expect(notes.slice(4)).toEqual([NOTE_200(210)])
+})
+
+for (const [path, tokens] of [['prompt', 200000], ['prompt', 300000], ['tool', 210000]] as const) {
+  test(`context write does not delay ${path} at ${tokens}`, async ($, on) => {
+    const world = setup(on)
+    await start($)
+    world.contextTokens = tokens
+    let release!: () => void
+    world.nudgeGate = new Promise(resolve => { release = resolve })
+    let delivered = false
+    const event = path === 'tool' ? $.tool.call(BASH) : $.prompt.submit(PROMPT)
+    const delivery = event.then(result => { delivered = true; return result.context })
+    try {
+      await waitForBackground(() => world.nudges.length === 1 && delivered)
+      const notice = tokens === 300000 ? NOTE_300(300) : NOTE_200(tokens / 1000)
+      expect(await delivery).toEqual(path === 'tool' ? ['existing tool context', notice] : [notice])
+      expect(world.writtenNudges).toEqual([])
+    } finally { release() }
+    await waitForBackground(() => world.writtenNudges.length === 1)
+    expect(world.writtenNudges).toEqual([{ type: 'nudge', session: world.sessionId, kind: 'context',
+      tier: tokens === 300000 ? 300000 : 200000, context: tokens }])
+  })
+}
+
+for (const reason of ['clear', 'resume'] as const) {
+  test(`measure during ${reason} preserves the next reminder's session`, { options: { stretchCalls: 1 } }, async ($, on) => {
+    const world = setup(on)
+    await start($)
+    await $.tool.call(BASH)
+    let release!: () => void
+    world.nudgeGate = new Promise(resolve => { release = resolve })
+    let ended = false
+    const end = $.session.end({ reason, sessionId: world.sessionId, resume: { id: world.sessionId } }).then(() => { ended = true })
+    await waitForBackground(() => world.nudges.length === 2)
+    let endedBeforeWrite: boolean
+    try {
+      await measure($, world, 20)
+      endedBeforeWrite = ended
+      expect(world.writtenNudges.length).toBe(1)
+    } finally { release() }
+    await end
+    world.sessionId = 'new-session'
+    await $.tool.call(BASH)
+    const stretch = { type: 'nudge', kind: 'stretch', reasons: [], calls: 1, context: null, seq: 1 }
+    expect(world.writtenNudges).toEqual([
+      { ...stretch, session: 'test-session' },
+      { type: 'nudge', kind: 'stretch-end', session: 'test-session', calls: 1, reminders: 1 },
+      { ...stretch, session: 'new-session' },
+    ])
+    expect(endedBeforeWrite).toBe(true)
+  })
+}
+
+for (const reason of ['clear', 'resume'] as const) {
+  test(`breaker TaskStop during ${reason} preserves the next reminder's session`, { options: { stretchCalls: 1 } }, async ($, on) => {
+    const world = setup(on)
+    await start($)
+    await measure($, world, 20)
+    await $.tool.call(WORKFLOW)
+    await $.session.end({ reason, sessionId: world.sessionId, resume: { id: world.sessionId } })
+    await measure($, world, 85)
+    await waitForBackground(() => world.stops.includes(world.workflowTaskId))
+
+    world.sessionId = 'new-session'
+    await $.tool.call(BASH)
+    expect(world.writtenNudges).toEqual([{ type: 'nudge', kind: 'stretch', session: 'new-session',
+      reasons: ['pressure'], calls: 1, context: null, seq: 1 }])
+  })
+}
+
+test('clear then an immediate resume of the same conversation re-arms its tiers', async ($, on) => {
+  const world = setup(on)
+  await start($)
+  const first = world.sessionId
+  world.contextTokens = 250000
+  expect((await $.prompt.submit(PROMPT)).context).toEqual([NOTE_200(250)])
+  // No hook runs between the boundaries: /clear starts B, and B is left at once for A.
+  await $.session.end({ sessionId: first, resume: { id: first }, reason: 'clear' })
+  await $.session.end({ sessionId: 'between', resume: { id: 'between' }, reason: 'resume' })
+  world.sessionId = first
+  expect((await $.prompt.submit(PROMPT)).context).toEqual([NOTE_200(250)])
 })

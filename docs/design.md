@@ -275,17 +275,32 @@ workflow with a known run ID includes instructions for `resumeFromRunId`.
 Claude receives these messages on the next eligible main-loop tool result
 or ordinary prompt. Mode `off` disables this protection.
 
-**Main loop.** Hand-offs are on with `g >= 0.5`, steering enabled, no
-5-hour reading at or above 90%, and at least one of these reasons:
+**Main loop.** A stretch reminder requires steering to be enabled, Codex
+headroom `g >= 0.5`, and no 5-hour reading at or above 90%. It names
+`pressure` when there is a 5-hour reading and `P >= 0.3`, and `limit`
+when the main model's family is ahead or full. With neither reason it
+names `context`. It includes a `run --kind task` command.
 
-- `pressure` when there is a 5-hour reading and `P >= 0.3`
-- `limit` when the main model's family is ahead or full
+With the default settings, the interval is 12 calls up to 250k context
+and falls to 6 as the context grows. For a known context size C it is
+min(stretchCalls, max(6, ceil(stretchContextBudget / C))); with an
+unknown size it is stretchCalls. Bash, Edit, Write, Read, Grep, Glob and
+NotebookEdit count individually, including parallel calls. Refused calls
+and subagent tools do not count. Each counted result compares the calls
+since the last reminder against the interval for its current C. Calls
+accumulate while the gate is closed. An ordinary prompt resets the count.
 
-The stretch reminder fires once per ordinary user prompt, on the first
-counted main-loop tool result at or after `stretchCalls` (default 12)
-when hand-offs are on. Bash, Edit, Write, Read, Grep, Glob and NotebookEdit
-count. The reminder lists the active reasons and gives a `run --kind task`
-command. Refused calls and tools run by a subagent do not count.
+After an eligible main-thread tool result (including uncounted tools)
+and on an ordinary prompt, crossfeed reads the last main-thread request's
+input tokens, including cache writes and reads, from `session.usage()`.
+A missing or invalid size uses the unknown interval and leaves notice tiers
+alone. In enabled mode, observations at or above 200k and 300k queue context
+notices after existing notices. A first observation at 300k or above gives
+only the higher notice. An observation below 150k re-arms both tiers in
+any mode. Switching off discards queued notices. Reserve and Codex headroom
+do not gate these notices. For the 300k notice, a local summary supplies the
+automatic compaction threshold when available and enabled. A jump straight
+to compaction can occur between observations.
 
 At 90% of the 5-hour window, reserve takes precedence at delivery. Claude
 gets the reserve notice once per window and is asked to finish the current
@@ -293,7 +308,7 @@ step, keep a hand-off note and start no new autonomous work. Pressure,
 family and stretch advice is suppressed while in reserve.
 Subagent admission uses its own rules above. Pressure, reserve and family notices can arrive with a main-loop tool result or an ordinary
 user prompt. A refused tool call, slash command or meta prompt does not
-carry them. Prompt submission uses the readings already held.
+carry them. Prompt submission uses the quota readings already held.
 
 Notices and the stretch count belong to a conversation. Claude Code reports
 `/clear` and a resume as the end of a session without a new start; after
@@ -445,8 +460,10 @@ plugin.
   A legacy resume without a recorded model omits the model flag.
   A `stop` line records the session, kind, tier, prior job on a resume,
   reason and longest counted weekly window's use when available. The
-  plugin sends `record` a nudge row with the session, reasons and call count
-  when it delivers a stretch reminder.
+  plugin records each stretch reminder's session, reasons, calls, context size and
+  sequence, and each context notice's session, tier and context size. At the
+  next ordinary prompt or session end, a message with reminders gets a
+  `stretch-end` row with its final call and reminder counts.
   The same command accepts routing decisions, agent starts and breaker outcomes.
 - **Claude usage.** `claude-usage` reads model-scoped weekly limits as
   section 5 says. It finds Claude Code through `$CROSSFEED_CLAUDE`, then
@@ -532,7 +549,7 @@ the original event continue.
   model name counts under `Codex default`.
 - **launches stopped at the Codex stop** counts guard refusals. These
   launches have no job record.
-- **nudges** includes historical notices and current stretch reminders.
+- **nudges** counts historical balance notices, stretch reminders and context notices.
 
 Compare a week with crossfeed against a week without. Time locked out
 should fall; most checked jobs should pass their first check in each tier;

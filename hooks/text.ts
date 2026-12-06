@@ -123,13 +123,25 @@ export function statusLine(a: {
   return parts.join(' · ')
 }
 
-export function stretchReminder(a: { calls: number; u?: number; script: string; session?: string; limit?: LimitFact; reasons: HandOffReason[]; codexStopPercent?: number }): string {
+export function stretchReminder(a: { calls: number; context?: number; u?: number; script: string; session?: string; limit?: LimitFact; reasons: HandOffReason[]; codexStopPercent?: number }): string {
   const usage = a.limit
     ? `${a.limit.label} weekly ${Math.round(a.limit.percent)}% used, ${a.limit.state === 'full' ? 'limit used up' : 'ahead of pace'}.${a.u === undefined ? '' : ` Claude 5h ${Math.round(a.u)}%.`}`
     : a.u === undefined ? 'Claude 5h usage unknown.' : `Claude 5h ${Math.round(a.u)}%.`
   const session = a.session === undefined ? '' : ' --session ' + shellQuote(a.session)
   const command = `python3 -I ${shellQuote(a.script)} run --kind task${stopFlag(a.codexStopPercent)}${session}`
-  return `crossfeed: ${a.calls} main-loop tool calls since the last user prompt; ${usage} Hand-offs are on (${a.reasons.join(', ')}). Hand self-contained work to Codex with ${command} and the full brief on stdin. Add --write for work that should change project files. Start it as a background Bash command, wait for the exit notification, and check the result.`
+  const context = a.context === undefined ? '' : ` at about ${Math.floor(a.context / 1000)}k context`
+  const detail = a.reasons.length ? '; ' + usage : '.'
+  return `crossfeed: ${a.calls} main-loop tool calls since the last user prompt${context}${detail} Hand-offs are on (${a.reasons.join(', ') || 'context'}). Hand self-contained work to Codex with ${command} and the full brief on stdin. Add --write for work that should change project files. Start it as a background Bash command, wait for the exit notification, and check the result.`
+}
+
+export function contextNotice(tier: 200000 | 300000, context: number, threshold?: number): string {
+  const prefix = `crossfeed: the context is about ${Math.floor(context / 1000)}k tokens`
+  if (tier === 200000) {
+    return prefix + ", and each main-loop request re-reads all of it. Saving the current item's state when it finishes and asking the user to /clear lets the next item start in a fresh conversation."
+  }
+  const compact = threshold === undefined ? 'Automatic compaction drops detail when it runs.'
+    : `Automatic compaction runs at about ${Math.floor(threshold / 1000)}k tokens and drops detail.`
+  return `${prefix}. ${compact} Recording in-flight work in the project's state file or notes now preserves it across compaction.`
 }
 
 export function pressureNotice(a: { u: number; F?: number; P: number }): string {

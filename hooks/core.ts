@@ -2,12 +2,15 @@ import type { BackgroundState, BackgroundTask as Task } from '../types'
 import type { Config, Mode } from './config'
 import { CODEX_MAX_AGE, FIVE_HOUR_WINDOW_MS, INITIAL_PRESSURE, bucketState, familyOf, subagentFamily, decide, eligible, fit, forecast, headroomCause, knownHeadroom, shortProblem, pressure, shortWindow, spawnOrigin, updatePressure, weeklyWindow } from './policy'
 import type { AgentCall, ClaudeReading, CodexReading, UsageReading, BucketView, Family, FiveHour, HandOffReason, PressureState, ShortWindow, Spawn, SpawnOrigin, Tier } from './policy'
-import { breakerNotice, limitLines, limitNotice, denyText, dispatchCommand, heredocDelimiter, paceWarning, pressureNotice, reserveNotice, shortWindowStatus, spawnDenial, statusLine, stretchReminder } from './text'
+import { breakerNotice, contextNotice, limitLines, limitNotice, denyText, dispatchCommand, heredocDelimiter, paceWarning, pressureNotice, reserveNotice, shortWindowStatus, spawnDenial, statusLine, stretchReminder } from './text'
 
 import type { LimitFact } from './text'
 
 export type Route = { tier: 'A' | 'B'; reason: string }
-export type Nudge = { session: string | null; kind: 'stretch'; reasons: HandOffReason[]; calls: number | null }
+type Stretch = { session: string | null; kind: 'stretch'; reasons: HandOffReason[]; calls: number; context: number | null; seq: number }
+type ContextNudge = { session: string | null; kind: 'context'; tier: 200000 | 300000; context: number }
+type StretchEnd = { session: string | null; kind: 'stretch-end'; calls: number; reminders: number }
+export type Nudge = Stretch | ContextNudge | StretchEnd
 export type Notice = { text: string; nudge?: Nudge }
 type SpawnRow = { type: 'spawn'; session: string | null; origin: SpawnOrigin; run_id: string | null;
   agent_index: number | null; model: string | null; outcome: 'started' | 'refused' | 'unconfirmed' }
@@ -229,8 +232,10 @@ export type Core = {
   lastRecord(): DecisionRecord | undefined
   denial(route: Route, call: AgentCall, cwd: string, now: number, decided: DecisionRecord, briefFile?: string): string
   lastDecision(): string
-  toolCall(tool: string, now?: number): Notice | undefined
-  takeNotices(now?: number): Notice[]
+  toolCall(tool: string, now?: number, context?: number): { text: string; nudge: Stretch } | undefined
+  observeContext(context: number | undefined): ((threshold?: number) => void) | undefined
+  endMessage(): StretchEnd | undefined
+  takeNotices(now?: number, reminder?: Notice): Notice[]
   userPrompt(now?: number): Notice[]
   stopFailure(error: string): { resetAt: string } | undefined
   setMode(mode: Mode): void
@@ -263,7 +268,11 @@ export function createCore(config: Config, script: string, session?: string, sav
   let pendingPressure: string | undefined
   let pendingReserve: string | undefined
   let calls = 0
-  let stretchNotified = false
+  let last = 0
+  let seq = 0
+  let tiers = { sent: 0, estimating: false }
+  let contextGeneration = 0
+  let contextNotices: Notice[] = []
   let lastDecision = 'last subagent call: none yet'
 
   function views(now: number): BucketView[] {
@@ -337,7 +346,7 @@ export function createCore(config: Config, script: string, session?: string, sav
     })
   }
 
-  function takeNotices(now = latestNow ?? 0): Notice[] {
+  function takeNotices(now = latestNow ?? 0, reminder?: Notice): Notice[] {
     notifyLimit(now)
     const { open, limit, reasons } = mainLoop(now)
     const queued: Notice[] = []
@@ -358,7 +367,29 @@ export function createCore(config: Config, script: string, session?: string, sav
       }
     }
     limitNotices = []
+    if (reminder) queued.push(reminder)
+    queued.push(...contextNotices)
+    contextNotices = []
     return queued
+  }
+
+  function endMessage(): StretchEnd | undefined {
+    const row: StretchEnd | undefined = seq ? { kind: 'stretch-end', session: session ?? null, calls, reminders: seq } : undefined
+    calls = 0
+    last = 0
+    seq = 0
+    return row
+  }
+
+  function queueContext(tier: ContextNudge['tier'], context: number, threshold?: number): void {
+    contextNotices.push({ text: contextNotice(tier, context, threshold),
+      nudge: { kind: 'context', session: session ?? null, tier, context: Math.round(context) } })
+  }
+
+  function discardContext(): void {
+    contextNotices = []
+    tiers.estimating = false
+    contextGeneration++
   }
 
   function setLockout(resetAtMs: number | undefined): void {
@@ -380,8 +411,9 @@ export function createCore(config: Config, script: string, session?: string, sav
       reserveNotified = false
       limitNotified.clear()
       limitNotices = []
-      calls = 0
-      stretchNotified = false
+      endMessage()
+      discardContext()
+      tiers = { sent: 0, estimating: false }
     },
 
     setUsage(nextReading, problem, now) {
@@ -502,24 +534,53 @@ export function createCore(config: Config, script: string, session?: string, sav
 
     lastDecision: () => lastDecision,
 
-    toolCall(tool, now = latestNow ?? 0) {
+    observeContext(context) {
+      if (context === undefined) return
+      if (context < 150000) {
+        tiers = { sent: 0, estimating: false }
+        return
+      }
+      if (mode === 'off' || tiers.estimating) return
+      if (context >= 300000 && tiers.sent < 300000) {
+        // Reserve the crossing before the hook waits for the local compaction estimate.
+        const crossing = tiers
+        crossing.estimating = true
+        const generation = contextGeneration
+        contextNotices = contextNotices.filter(note => note.nudge?.kind !== 'context' || note.nudge.tier !== 200000)
+        return threshold => {
+          if (generation !== contextGeneration) return
+          crossing.sent = 300000
+          crossing.estimating = false
+          queueContext(300000, context, threshold)
+        }
+      }
+      if (context >= 200000 && tiers.sent < 200000) {
+        queueContext(200000, context)
+        tiers.sent = 200000
+      }
+    },
+
+    toolCall(tool, now = latestNow ?? 0, context) {
       if (!COUNTED_TOOLS.includes(tool)) return undefined
       calls += 1
-      if (stretchNotified || calls < config.stretchCalls) return undefined
-      const { reasons, limit } = mainLoop(now)
-      if (!reasons.length) return undefined
-      stretchNotified = true
-      return { text: stretchReminder({ calls, limit, reasons, u: reading.fiveHour?.percentUsed, script, session, codexStopPercent: config.codexStopPercent }),
-        nudge: { session: session ?? null, kind: 'stretch', reasons, calls } }
+      const interval = context === undefined ? config.stretchCalls
+        : Math.min(config.stretchCalls, Math.max(6, Math.ceil(config.stretchContextBudget / context)))
+      if (calls - last < interval) return undefined
+      const { open, reasons, limit } = mainLoop(now)
+      if (!open) return undefined
+      last = calls
+      seq++
+      return { text: stretchReminder({ calls, context, limit, reasons, u: reading.fiveHour?.percentUsed, script, session, codexStopPercent: config.codexStopPercent }),
+        nudge: { session: session ?? null, kind: 'stretch', reasons, calls, context: context === undefined ? null : Math.round(context), seq } }
     },
 
     takeNotices,
 
+    endMessage,
+
     userPrompt(now) {
-      const queued = takeNotices(now)
-      calls = 0
-      stretchNotified = false
-      return queued
+      endMessage()
+      return takeNotices(now)
     },
 
     stopFailure(error) {
@@ -533,6 +594,7 @@ export function createCore(config: Config, script: string, session?: string, sav
       mode = nextMode
       background.setMode(nextMode)
       if (mode === 'off') {
+        discardContext()
         pendingPressure = undefined
         pendingReserve = undefined
         limitNotices = []

@@ -107,3 +107,20 @@ class RecordTests(CrossfeedCase):
         for row in (SPAWN, BREAKER):
             payload = {"extra": "x" * 100000, **row}
             self.assertEqual(self.record(json.dumps(payload).encode(), 1, 0)[-1]["type"], row["type"])
+
+    def test_a11_nudge_ledger_and_report(self):
+        context = {"type": "nudge", "kind": "context", "session": None, "tier": 200000, "context": 200001}
+        end = {"type": "nudge", "kind": "stretch-end", "session": "s", "calls": 25, "reminders": 2}
+        good = [NUDGE, dict(NUDGE, context=210000, seq=1), dict(NUDGE, context=None, seq=2),
+                context, dict(context, tier=300000, context=310000), end]
+        bad = [dict(NUDGE, seq=0), dict(NUDGE, seq=True), dict(NUDGE, context="1"), dict(NUDGE, context=-1),
+               dict(context, tier=250000), dict(context, tier=200000.0), dict(context, context=False),
+               dict(context, session=""), dict(end, reminders=0), dict(end, session=5), dict(end, calls=True),
+               {k: v for k, v in context.items() if k != "context"},
+               {k: v for k, v in context.items() if k != "session"},
+               {k: v for k, v in end.items() if k != "session"}]
+        rows = self.record("\n".join(map(json.dumps, good + bad)).encode(), len(good), len(bad))
+        self.assertEqual([{k: v for k, v in row.items() if k not in ("ts", "v")} for row in rows], good)
+        report = run_crossfeed(["report"], env=self.env)
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertIn("nudges: balance on 0, balance off 0, stretch 3, context 2", report.stdout.decode().splitlines())

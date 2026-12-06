@@ -3,7 +3,7 @@ import type { BackgroundState } from '../types'
 import type { Mode } from './config'
 import { DEFAULTS, toConfig } from './config'
 import { createCore } from './core'
-import type { BackgroundRow, Core, DecisionRecord, Notice, Nudge, StopResult } from './core'
+import type { BackgroundRow, Core, DecisionRecord, Nudge, StopResult } from './core'
 import type { AgentCall, ClaudeReading, CodexReading, UsageReading, Family } from './policy'
 import { CODEX_MAX_AGE, shortProblem } from './policy'
 import { staticSection } from './text'
@@ -269,20 +269,64 @@ async function recordEvent($: EngineInterface, script: string, row: ({ type: 'de
   }
 }
 
-async function noticeText($: EngineInterface, script: string, items: Notice[]): Promise<string[]> {
-  for (const item of items) {
-    if (item.nudge) await recordEvent($, script, { type: 'nudge', ...item.nudge })
+// Keep stretch rows in message order even if a new prompt arrives during a write.
+// Context rows are independent, so delivering one need never wait for an end row.
+type StretchWrites = { last: Promise<void> }
+
+function recordNudge($: EngineInterface, script: string, writes: StretchWrites, nudge: Nudge): Promise<void> {
+  const write = () => recordEvent($, script, { type: 'nudge', ...nudge })
+  if (nudge.kind === 'context') return write()
+  writes.last = writes.last.then(write)
+  return writes.last
+}
+
+function positiveTokens(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
+}
+
+async function readContext($: EngineInterface): Promise<number | undefined> {
+  try { return positiveTokens((await $.session.usage()).context?.tokens) }
+  catch (error) { logFailure($, `context read failed: ${errorText(error)}`); return undefined }
+}
+
+async function compactThreshold($: EngineInterface): Promise<number | undefined> {
+  try {
+    const { breakdown } = (await $.session.usage({ breakdown: 'summary' })).context
+    return breakdown?.isAutoCompactEnabled === true ? positiveTokens(breakdown.autoCompactThreshold) : undefined
+  } catch (error) { logFailure($, `context breakdown failed: ${errorText(error)}`); return undefined }
+}
+
+async function mainLoopNotices($: EngineInterface, core: Core, script: string, writes: StretchWrites,
+  now: number, current: () => boolean, tool?: string): Promise<string[]> {
+  const context = await readContext($)
+  if (!current()) return []
+  const finish = core.observeContext(context)
+  if (finish) {
+    const threshold = await compactThreshold($)
+    if (!current()) return []
+    finish(threshold)
   }
-  return items.map(item => item.text)
+  const reminder = tool === undefined ? undefined : core.toolCall(tool, now, context)
+  const notices = core.takeNotices(now, reminder)
+  for (const notice of notices) {
+    if (!notice.nudge) continue
+    const written = recordNudge($, script, writes, notice.nudge)
+    if (notice.nudge.kind !== 'context') await written
+  }
+  return notices.map(note => note.text)
 }
 
 export const register: Register = (on, options) => {
   let core: Core | undefined
+  const stretchWrites: StretchWrites = { last: Promise.resolve() }
   const backgroundIO: BackgroundIO = { queue: { rows: [], writing: false, dropped: 0 }, writes: new Map() }
   let script = ''
   let session: string | undefined
   let conversationChanged = false
   let conversationVersion = 0
+  // The id of the session the last /clear or resume ended. The engine continues under another id,
+  // so a refresh that still reads this one is early and stays pending.
+  let endedSession: string | undefined
   // Track attempts separately from reading age: an unavailable or stale reading
   // must not trigger another subprocess on every call.
   let lastProbeAt = -Infinity
@@ -315,7 +359,7 @@ export const register: Register = (on, options) => {
   }
 
   function refreshConversation(version: number, id: string | undefined, saved: BackgroundState | undefined): void {
-    if (!conversationChanged || version !== conversationVersion) return
+    if (!conversationChanged || version !== conversationVersion || (id !== undefined && id === endedSession)) return
     session = id
     core?.newConversation(session, saved)
     conversationChanged = false
@@ -374,11 +418,14 @@ export const register: Register = (on, options) => {
     return next(e)
   }).catch(failOpen)
 
-  on('session.end', async (_$, e, next) => {
+  on('session.end', async ($, e, next) => {
+    const end = core?.endMessage()
+    const written = end ? recordNudge($, script, stretchWrites, end) : stretchWrites.last
     if (e.reason === 'clear' || e.reason === 'resume') {
+      endedSession = e.sessionId
       conversationChanged = true
       conversationVersion += 1
-    }
+    } else await written
     return next(e)
   }).catch(failOpen)
 
@@ -413,8 +460,10 @@ export const register: Register = (on, options) => {
     if (e.isMeta || e.command || !core) return next(e)
     const now = await clock($)
     if (version !== conversationVersion) return next(e)
-    const notices = core.userPrompt(now)
-    return next(notices.length ? { ...e, context: [...(e.context ?? []), ...await noticeText($, script, notices)] } : e)
+    const end = core.endMessage()
+    if (end) void recordNudge($, script, stretchWrites, end)
+    const notices = await mainLoopNotices($, core, script, stretchWrites, now, () => version === conversationVersion)
+    return next(notices.length ? { ...e, context: [...(e.context ?? []), ...notices] } : e)
   }).catch(failOpen)
 
   on('tool.call', { tool: 'Agent' }, async ($, e, next) => {
@@ -468,7 +517,7 @@ export const register: Register = (on, options) => {
     const version = conversationVersion
     if (conversationChanged) refreshConversation(version, ...await loadConversation($, backgroundIO.writes))
     const ran = await next(e)
-    // A refused call is not a hands-on step and must not use up the one reminder.
+    // Only tool results from this conversation can contribute a step or a notice.
     if (ran.deny !== undefined || version !== conversationVersion || !core) return ran
     try {
       const result = ran.result
@@ -484,10 +533,8 @@ export const register: Register = (on, options) => {
       const now = await clock($)
       // A tool finishing after /clear has no counted step or notice in the new prompt.
       if (version !== conversationVersion) return ran
-      const note = core.toolCall(String(e.tool), now)
-      const notices = core.takeNotices(now)
-      if (note) notices.push(note)
-      return notices.length ? { ...ran, context: [...(ran.context ?? []), ...await noticeText($, script, notices)] } : ran
+      const notices = await mainLoopNotices($, core, script, stretchWrites, now, () => version === conversationVersion, String(e.tool))
+      return notices.length ? { ...ran, context: [...(ran.context ?? []), ...notices] } : ran
     } catch { return ran }
   }).catch(failOpen)
 

@@ -3,6 +3,7 @@ export type Mode = 'auto' | 'off'
 export type Config = {
   mode: Mode
   eligibleTypes: string[]
+  stretchContextBudget: number
   stretchCalls: number
   codexStopPercent: number
   shedPercent: number
@@ -12,6 +13,7 @@ export type Config = {
 export const DEFAULTS: Config = {
   mode: 'auto',
   eligibleTypes: ['general-purpose', 'claude'],
+  stretchContextBudget: 3000000,
   stretchCalls: 12,
   codexStopPercent: 85,
   shedPercent: 85,
@@ -29,6 +31,7 @@ export function toConfig(options: Record<string, unknown> | undefined): Config {
     eligibleTypes: typeof values.eligibleTypes === 'string'
       ? values.eligibleTypes.split(',').map(type => type.trim()).filter(type => type.length > 0)
       : [...DEFAULTS.eligibleTypes],
+    stretchContextBudget: positiveNumber(values.stretchContextBudget, DEFAULTS.stretchContextBudget),
     stretchCalls: positiveNumber(values.stretchCalls, DEFAULTS.stretchCalls),
     codexStopPercent: typeof values.codexStopPercent === 'number' && values.codexStopPercent > 0 && values.codexStopPercent <= 100
       ? values.codexStopPercent : DEFAULTS.codexStopPercent,

@@ -28,8 +28,14 @@
     "stretchCalls": {
       "type": "number",
       "title": "Long-stretch reminder",
-      "description": "Counted main-loop tool calls per prompt before a hand-off reminder under Claude pressure or a model limit.",
+      "description": "Caps the calculated reminder interval in counted calls and sets the interval when context size is unknown. A closed hand-off gate can delay delivery beyond that interval.",
       "default": 12
+    },
+    "stretchContextBudget": {
+      "type": "number",
+      "title": "Stretch context budget",
+      "description": "Context tokens budgeted across counted calls between reminders. Larger contexts shorten the interval, down to six calls or stretchCalls if lower.",
+      "default": 3000000
     },
     "codexStopPercent": {
       "type": "number",

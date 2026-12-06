@@ -229,3 +229,16 @@ test('both refusal command forms carry the same custom stop before the input arg
     expect(dispatchCommand({ ...options, codexStopPercent: 85 })).toBe(dispatchCommand(options))
   }
 })
+
+test('A6 exact reminder text', async () => {
+  const args = { calls: 12, u: 62, script: '/x/crossfeed.py' }
+  const prefix = 'crossfeed: 12 main-loop tool calls since the last user prompt'
+  const tail = " Hand self-contained work to Codex with python3 -I '/x/crossfeed.py' run --kind task and the full brief on stdin. Add --write for work that should change project files. Start it as a background Bash command, wait for the exit notification, and check the result."
+  for (const context of [208999.9, undefined]) {
+    const size = context === undefined ? '' : ' at about 208k context'
+    expect(stretchReminder({ ...args, context, reasons: [] })).toBe(prefix + size + '. Hand-offs are on (context).' + tail)
+    expect(stretchReminder({ ...args, context, reasons: ['pressure'] })).toBe(prefix + size + '; Claude 5h 62%. Hand-offs are on (pressure).' + tail)
+    expect(stretchReminder({ ...args, context, reasons: ['limit'], limit: { label: 'Opus', percent: 82, state: 'ahead' } }))
+      .toBe(prefix + size + '; Opus weekly 82% used, ahead of pace. Claude 5h 62%. Hand-offs are on (limit).' + tail)
+  }
+})

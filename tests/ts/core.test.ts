@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { DEFAULTS } from '../../hooks/config'
+import { DEFAULTS, toConfig } from '../../hooks/config'
 import { createCore } from '../../hooks/core'
 import type { Core } from '../../hooks/core'
 import type { AgentCall, CodexReading } from '../../hooks/policy'
@@ -253,7 +253,7 @@ test('reserve notices are once per window and reset jitter does not repeat them'
   cleanStatus(core, RESET)
 })
 
-test('stretch reminders count only main-loop tools and occur once per prompt', async () => {
+test('stretch reminders count only main-loop tools between reminders', async () => {
   const core = createCore(DEFAULTS, SCRIPT)
   heavy(core)
   for (let i = 0; i < 12; i++) {
@@ -267,7 +267,7 @@ test('stretch reminders count only main-loop tools and occur once per prompt', a
   expect(core.toolCall('Bash')?.text.includes('12 main-loop tool calls')).toBe(true)
 })
 
-test('all seven counted tools contribute and low pressure gives no reminder', async () => {
+test('all seven counted tools contribute and low pressure permits a reminder', async () => {
   const core = createCore({ ...DEFAULTS, stretchCalls: 7 }, SCRIPT)
   heavy(core)
   for (const tool of ['Bash', 'Edit', 'Write', 'Read', 'Grep', 'Glob']) {
@@ -276,7 +276,9 @@ test('all seven counted tools contribute and low pressure gives no reminder', as
   expect(core.toolCall('NotebookEdit')?.text.includes('7 main-loop tool calls')).toBe(true)
   const quiet = createCore(DEFAULTS, SCRIPT)
   measure(quiet, 5)
-  for (let i = 0; i < 20; i++) expect(quiet.toolCall('Bash')).toBe(undefined)
+  quiet.setCodex(codex())
+  for (let i = 1; i < 12; i++) expect(quiet.toolCall('Bash')).toBe(undefined)
+  expect(quiet.toolCall('Bash')?.nudge.reasons).toEqual([])
 })
 
 test('off mode suppresses steering notices and reminders and mode changes stay local', async () => {
@@ -741,4 +743,79 @@ test('pace toggle requires a genuine crossing', async () => {
     expect(warnings().length).toBe(1)
     expect(warnings()).toEqual([])
   }
+})
+
+function stretchCore(options = DEFAULTS) {
+  const core = createCore(options, SCRIPT)
+  measure(core, 20)
+  core.setCodex(codex())
+  return core
+}
+
+function reminders(core: Core, count: number, context?: number) {
+  const delivered: number[] = []
+  for (let i = 1; i <= count; i++) {
+    const note = core.toolCall('Read', BASE, context)
+    if (note) delivered.push(note.nudge.calls)
+  }
+  return delivered
+}
+
+test('A1 repeated intervals', async () => {
+  expect(reminders(stretchCore(), 36, 200000)).toEqual([12, 24, 36])
+})
+
+test('A2 fixed context intervals', async () => {
+  for (const [context, first] of [[300000, 10], [400000, 8], [550000, 6], [undefined, 12]] as const) {
+    expect(reminders(stretchCore(), first, context)).toEqual([first])
+  }
+})
+
+test('A3 changing context', async () => {
+  const core = stretchCore()
+  expect(reminders(core, 12, 200000)).toEqual([12])
+  expect(reminders(core, 8, 400000)).toEqual([20])
+})
+
+test('A4 message and conversation resets', async () => {
+  const core = stretchCore()
+  expect(reminders(core, 17, 200000)).toEqual([12])
+  core.userPrompt()
+  expect(reminders(core, 17, 200000)).toEqual([12])
+  core.newConversation('next')
+  expect(reminders(core, 12, 200000)).toEqual([12])
+})
+
+test('A5 gate reopening', async () => {
+  const core = stretchCore()
+  measure(core, 90)
+  expect(reminders(core, 12, 200000)).toEqual([])
+  measure(core, 89)
+  expect(reminders(core, 13, 200000)).toEqual([13, 25])
+})
+
+test('A9 configured context budget', async () => {
+  expect(reminders(stretchCore(toConfig({ stretchContextBudget: 1500000 })), 6, 250000)).toEqual([6])
+  for (const value of [0, -1, NaN, Infinity, '1500000']) {
+    expect(toConfig({ stretchContextBudget: value }).stretchContextBudget).toBe(3000000)
+  }
+})
+
+test('A7 queued context notice order', async () => {
+  const core = stretchCore()
+  measure(core, 85)
+  core.observeContext(210000)
+  core.observeContext(320000)?.()
+  const notes = core.takeNotices()
+  expect(notes.length).toBe(2)
+  expect(notes[0]?.text).toContain('pressure')
+  expect(notes[1]?.text).toContain('320k tokens')
+  core.observeContext(140000)
+  core.observeContext(210000)
+  core.setMode('off')
+  expect(core.takeNotices()).toEqual([])
+  core.setMode('auto')
+  core.observeContext(320000)?.()
+  core.newConversation('next')
+  expect(core.takeNotices()).toEqual([])
 })

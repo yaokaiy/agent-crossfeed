@@ -19,6 +19,7 @@ the Codex CLI while Codex has headroom.
 
 - **Routes by the brief and available Codex quota.** Eligible implementation, research and review calls go to Codex. Design and front-end judgment stay on Claude.
 - **Tracks each model's weekly limit.** When the main model runs ahead of pace or reaches its limit, Claude gets a reminder to hand off execution if Codex has room.
+- **Watches what long stretches cost.** Every main-loop request re-reads the whole context, so Claude gets a hand-off reminder during long hands-on stretches, sooner as the context grows, and a note when the context passes 200k and 300k tokens.
 - **Keeps you in one conversation.** A hand-off refuses the subagent call
   and gives Claude one command that runs the same brief on Codex; Claude is
   told to check what comes back.

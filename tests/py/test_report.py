@@ -337,7 +337,7 @@ class ReportTests(CrossfeedCase):
                          "jobs: 14 (done 12, failed 1, limit 0, timeout 1, interrupted 0); codex tokens: 2900000; median: 6m05s\n"
                          "jobs by model: Codex default 10, custom 2, gpt-6.2-astra 2\n"
                          "launches stopped at the Codex stop: 1\n"
-                         "nudges: balance on 1, balance off 1, stretch 2\n"
+                         "nudges: balance on 1, balance off 1, stretch 2, context 0\n"
                          "first-delivery checks: A 5/6, B 2/2; unchecked: 6\n"
                          "read job results used: yes 0, partly 0, no 0; not rated: 12\n")
 
@@ -352,7 +352,7 @@ class ReportTests(CrossfeedCase):
             "tokens": 2900000, "median_wall_s": 365.0, "unchecked": 6,
             "limit_jobs": 1, "account_week_jobs": 1, "codex_surplus_jobs": 1,
             "by_model": {"Codex default": 10, "custom": 2, "gpt-6.2-astra": 2},
-            "stops": 1, "nudges": {"balance-on": 1, "balance-off": 1, "stretch": 2},
+            "stops": 1, "nudges": {"balance-on": 1, "balance-off": 1, "stretch": 2, "context": 0},
             "spawns": None, "breaker": None,
             "decisions": {"total": 0, "ineligible": 0, "handed_off": 0, "run": 0, "stayed": 0},
             "used": {"yes": 0, "partly": 0, "no": 0, "unrated": 12},
@@ -381,7 +381,7 @@ class ReportTests(CrossfeedCase):
                                  "jobs: 0 (done 0, failed 0, limit 0, timeout 0, interrupted 0); codex tokens: 0; median: n/a\n"
                                  "jobs by model: none\n"
                                  "launches stopped at the Codex stop: 0\n"
-                                 "nudges: balance on 0, balance off 0, stretch 0\n"
+                                 "nudges: balance on 0, balance off 0, stretch 0, context 0\n"
                                  "first-delivery checks: A 0/0, B 0/0; unchecked: 0\n"
                                  "read job results used: yes 0, partly 0, no 0; not rated: 0\n")
 

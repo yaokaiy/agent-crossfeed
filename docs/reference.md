@@ -19,10 +19,16 @@ Set them with `/plugin configure agent-crossfeed@agent-crossfeed`.
 | --- | --- | --- |
 | `mode` | `auto` | auto routes eligible tier A and B calls whenever Codex has headroom. off stops steering. |
 | `eligibleTypes` | `general-purpose,claude` | Comma-separated subagent types whose briefs can be handed to Codex. |
-| `stretchCalls` | `12` | Counted hands-on main-loop tool calls in one prompt before the one hand-off reminder, sent while hand-offs are on. |
+| `stretchCalls` | `12` | Caps the calculated reminder interval in counted calls and sets the interval when context size is unknown. A closed hand-off gate can delay delivery beyond that interval. |
+| `stretchContextBudget` | `3000000` | Positive token budget used to scale the interval to the current context size. |
 | `codexStopPercent` | `85` | Stop handing off new work when a long Codex quota window reaches this percentage at its start. The stop rises in step with the time elapsed to 100 at the reset. Use a value greater than 0 and at most 100. |
 | `shedPercent` | `85` | Refuse new background Claude agents and try to stop this conversation's registered background tasks when the 5-hour window reaches this percentage. Use a value greater than 0 and at most 100. |
 | `timeoutMinutes` | `30` | Codex execution time limit in minutes for subagent hand-offs. |
+
+With the default settings, the interval is 12 calls up to 250k context and falls to 6 as the context grows.
+For a known context size C it is min(stretchCalls, max(6, ceil(stretchContextBudget / C))); with an
+unknown size it is stretchCalls. A reminder requires enabled steering, Codex headroom of at least
+0.5 and no 5-hour reading at or above 90%.
 
 ## Status line
 
@@ -162,7 +168,21 @@ earlier one. The plugin sends `record` one JSON object per line with a
 payloads can hold up to 16,384 bytes plus the compact `type` field added by the hook.
 Spawn and breaker rows have no byte limit. The command validates each row, appends the
 valid rows under one lock and returns the counts written and skipped.
-A nudge records delivery of a stretch reminder. A launch stopped by the Codex quota guard writes
+Each `nudge` row carries its session. A `stretch` row records the reasons, counted calls since
+the prompt, rounded token count (`context`, or null when unknown) and reminder ordinal (`seq`,
+starting at 1). Older stretch rows may lack the last two fields. A `context` row records the
+delivered notice's `tier` (200000 or 300000) and rounded token count. On the next ordinary prompt
+or session end, a message with reminders gets one `stretch-end` row with its total `calls` and
+`reminders`. Meta prompts and commands leave the message open.
+
+For a reminder with a known session and `seq`, use the interval from its `ts` to the `ts` of the
+first later `stretch-end` in that session. Treat the outcome as unknown if either field is missing,
+the session is null, or another reminder restarts at `seq: 1` before the end row.
+A `run` job belongs to that interval when its `session` matches and its
+`started` time falls within it. Without a later end row the interval is open and the outcome unknown.
+The report counts delivered context notices and stretch reminders. End rows are excluded.
+
+A launch stopped by the Codex quota guard writes
 a `stop` line with its reason before a job directory is created.
 
 `report` groups fresh hand-offs by their recorded cause. Its “jobs by model” line includes resumes

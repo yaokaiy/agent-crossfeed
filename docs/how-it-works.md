@@ -95,9 +95,9 @@ result or ordinary prompt. Mode `off` disables this protection.
   reason in one line.
   `/crossfeed status` shows the readings, the pressure, what would be
   handed off now, and why the last call was or was not.
-- Notices about pressure, model limits and the 5-hour reserve, and at
-  most one stretch reminder per ordinary user prompt when a counted call
-  reaches or passes `stretchCalls` while hand-offs are on.
+- Notices about pressure, model limits and the 5-hour reserve, plus notes when the context
+  reaches 200k and 300k tokens. Hand-off reminders repeat during long
+  hands-on stretches and arrive sooner as the context grows.
 - Model-specific weekly usage, pace and state in status.
 - While the 5-hour window is short, crossfeed refuses new background Claude agents. At the shed line, the breaker tries to stop this conversation’s registered background tasks.
 - A local record of each routing decision outside `off` mode (a decision

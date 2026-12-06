@@ -1504,19 +1504,41 @@ def _decision_record(data):
     return record
 
 
-NUDGE_KINDS = ("balance-on", "balance-off", "stretch")
+COUNTED_NUDGES = ("balance-on", "balance-off", "stretch", "context")
+
+
+def _nudge_int(data, field, minimum):
+    value = data.get(field)
+    if type(value) is not int or value < minimum:
+        raise ValueError("invalid nudge {}".format(field))
+    return value
 
 
 def _nudge_record(data):
-    if data.get("kind") not in NUDGE_KINDS:
-        raise ValueError("nudge kind must be balance-on, balance-off or stretch")
+    kind = data.get("kind")
+    row = {"type": "nudge", "session": data.get("session"), "kind": kind}
+    if kind in ("context", "stretch-end"):
+        if "session" not in data or (data["session"] is not None and not _record_text(data["session"])):
+            raise ValueError("nudge session must be a non-empty string or null")
+        if kind == "stretch-end":
+            return dict(row, calls=_nudge_int(data, "calls", 0), reminders=_nudge_int(data, "reminders", 1))
+        tier = _nudge_int(data, "tier", 0)
+        if tier not in (200000, 300000):
+            raise ValueError("invalid context tier")
+        return dict(row, tier=tier, context=_nudge_int(data, "context", 0))
+    if kind not in ("balance-on", "balance-off", "stretch"):
+        raise ValueError("unknown nudge kind")
     reasons = data.get("reasons")
     if not isinstance(reasons, list) or not all(isinstance(reason, str) for reason in reasons):
         raise ValueError("nudge reasons must be a list of strings")
     if "calls" not in data or (data["calls"] is not None and type(data["calls"]) is not int):
         raise ValueError("nudge calls must be an integer or null")
-    return {"type": "nudge", "session": data.get("session"), "kind": data["kind"],
-            "reasons": reasons, "calls": data["calls"]}
+    if kind == "stretch":
+        if "context" in data:
+            row["context"] = None if data["context"] is None else _nudge_int(data, "context", 0)
+        if "seq" in data:
+            row["seq"] = _nudge_int(data, "seq", 1)
+    return dict(row, reasons=reasons, calls=data["calls"])
 
 
 SPAWN_ORIGINS = ("workflow", "fork", "teammate", "resume", "agent-tool", "other")
@@ -1921,7 +1943,7 @@ def fold(records: list, since: datetime.datetime) -> dict:
                     "B": {"jobs": 0, "checked": 0, "passed": 0}},
         "tokens": 0, "median_wall_s": None, "unchecked": 0,
         "limit_jobs": 0, "account_week_jobs": 0, "codex_surplus_jobs": 0,
-        "by_model": {}, "stops": 0, "nudges": dict.fromkeys(NUDGE_KINDS, 0),
+        "by_model": {}, "stops": 0, "nudges": dict.fromkeys(COUNTED_NUDGES, 0),
         "spawns": None, "breaker": None,
         "decisions": {"total": 0, "ineligible": 0, "handed_off": 0, "run": 0, "stayed": 0},
         "used": {"yes": 0, "partly": 0, "no": 0, "unrated": 0},
@@ -1963,7 +1985,7 @@ def fold(records: list, since: datetime.datetime) -> dict:
             _fold_decision(summary["decisions"], record, briefs)
         elif record.get("type") == "stop":
             summary["stops"] += 1
-        elif record.get("type") == "nudge" and record.get("kind") in NUDGE_KINDS:
+        elif record.get("type") == "nudge" and record.get("kind") in COUNTED_NUDGES:
             summary["nudges"][record["kind"]] += 1
         elif (record.get("type") == "job" and isinstance(record.get("id"), str)
               and record.get("status") in ("done", "failed", "limit", "timeout", "interrupted")):
@@ -2011,7 +2033,7 @@ def _report_text(summary, days):
             statuses["interrupted"], summary["tokens"], median_text),
         "jobs by model: " + (models or "none"),
         "launches stopped at the Codex stop: {}".format(summary["stops"]),
-        "nudges: balance on {balance-on}, balance off {balance-off}, stretch {stretch}".format(**summary["nudges"]),
+        "nudges: balance on {balance-on}, balance off {balance-off}, stretch {stretch}, context {context}".format(**summary["nudges"]),
         "first-delivery checks: A {}/{}, B {}/{}; unchecked: {}".format(
             tier_a["passed"], tier_a["checked"], tier_b["passed"], tier_b["checked"], summary["unchecked"]),
         "read job results used: yes {yes}, partly {partly}, no {no}; not rated: {unrated}".format(**summary["used"]),
