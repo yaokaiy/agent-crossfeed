@@ -106,11 +106,7 @@ After a write job, Claude is told to run the brief's check through
 that succeeded, such as a review, it is told to verify the job's claims and
 record through `crossfeed.py used` whether it used the result.
 
-Fresh jobs select a model and reasoning effort by role and stakes. Routine execution uses
-`gpt-6.2-sol`. Judgment and important work use `gpt-6.2-astra`. Pass `--stakes important`
-when the owner says the work matters, the result will be published, or the work is hard to undo.
-Use `--kind review --artifact ID` to give an artifact one acceptance review and two resumed checks.
-Another review needs the owner’s words in `--owner-ok`. [Dispatcher reference](docs/reference.md#the-dispatcher)
+For model selection and how to request or resume an acceptance review, see the [dispatcher reference](docs/reference.md#the-dispatcher).
 
 ## Commands and options
 
@@ -120,12 +116,12 @@ Use `/crossfeed status` to check routing, `/crossfeed report` for the past seven
 
 - crossfeed passes a brief to your Codex CLI and to nothing else, and
   Codex runs it under your Codex configuration.
-- Crossfeed stores briefs, schemas, results, job state, event and error logs, quota readings, and its ledger locally. The dispatcher creates private files. See [Safety and data](docs/reference.md#safety-and-data) for storage locations and ledger contents.
+- Crossfeed stores briefs, results, job state, event and error logs, quota readings, and its ledger locally. For an output schema, the job records the path to the file you supplied. The dispatcher creates private files. See [Safety and data](docs/reference.md#safety-and-data) for storage locations and ledger contents.
 - To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## Status and limits
 
-Version 0.5.2 is an early release.
+Version 0.6.0 is an early release.
 
 - Hand-offs aim to make lockouts rarer and later. A before and after count
   is not in yet (see [Measured so far](docs/how-it-works.md#measured-so-far)), and what the

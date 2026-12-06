@@ -25,7 +25,7 @@ Set them with `/plugin configure agent-crossfeed@agent-crossfeed`.
 | `shedPercent` | `85` | Refuse new background Claude agents and try to stop this conversation's registered background tasks when the 5-hour window reaches this percentage. Use a value greater than 0 and at most 100. |
 | `timeoutMinutes` | `30` | Codex execution time limit in minutes for subagent hand-offs. |
 
-With the default settings, the interval is 12 calls up to 250k context and falls to 6 as the context grows.
+With the default settings, the interval is 12 calls up to about 273k context and falls to 6 as the context grows.
 For a known context size C it is min(stretchCalls, max(6, ceil(stretchContextBudget / C))); with an
 unknown size it is stretchCalls. A reminder requires enabled steering, Codex headroom of at least
 0.5 and no 5-hour reading at or above 90%.
@@ -73,7 +73,7 @@ Claude Code sets in the shells it starts.
 Fresh and resumed jobs use your Codex configuration. `--write` tells Codex
 to make changes within the workspace and run the check in the brief.
 A read job can use temporary files and is told to leave project files
-alone. A resume keeps the original job's role. Every job, including a resume,
+alone. A resume keeps the original job’s read or write instructions. Codex configuration controls filesystem access. Pass `--kind review` again when resuming an acceptance review for a check. Every job, including a resume,
 lets Codex use `CLAUDE.md` as a fallback for project instructions.
 
 Fresh jobs default to `--stakes routine`. Use `--stakes important` when the owner
@@ -185,7 +185,7 @@ The report counts delivered context notices and stretch reminders. End rows are 
 A launch stopped by the Codex quota guard writes
 a `stop` line with its reason before a job directory is created.
 
-`report` groups fresh hand-offs by their recorded cause. Its “jobs by model” line includes resumes
+For fresh jobs, `report` counts the three historical cause values `limit`, `account-week` and `codex-surplus`. Other cause values remain in the job ledger. Its “jobs by model” line includes resumes
 and groups jobs without a recorded model name under “Codex default.”
 
 ## Install notes

@@ -169,8 +169,7 @@ where `fine(x) = floor(x * 1e6 + 0.5) / 1e6`, explained below.
 
 The stop is 85 when a weekly window starts, 92.5 halfway and 100 at the
 reset, so quota that would otherwise expire unused can still be handed
-off. Hand-offs taper over the last 10 to 20 points before the stop, sooner
-when the reset is far away. A window of 6 hours or less gives 0 at 90%
+off. The headroom score falls over the final 10 to 20 percentage points before the stop. In `auto`, every eligible tier A or B call is still handed off while that score is positive. A window of 6 hours or less gives 0 at 90%
 used and 1 below. With several windows the smallest value counts,
 excluding any whose reset time has arrived. A fresh reported limit gives known headroom of 0. Absent a
 reported limit, an empty set of current windows gives unknown headroom.
@@ -281,7 +280,7 @@ headroom `g >= 0.5`, and no 5-hour reading at or above 90%. It names
 when the main model's family is ahead or full. With neither reason it
 names `context`. It includes a `run --kind task` command.
 
-With the default settings, the interval is 12 calls up to 250k context
+With the default settings, the interval is 12 calls up to about 273k context
 and falls to 6 as the context grows. For a known context size C it is
 min(stretchCalls, max(6, ceil(stretchContextBudget / C))); with an
 unknown size it is stretchCalls. Bash, Edit, Write, Read, Grep, Glob and
@@ -544,7 +543,7 @@ the original event continue.
 - **agent starts** by origin and outcome, and **breaker stops**. These counts are unavailable until background events have been recorded.
 - **read job results used**: how many successful read jobs the model
   rated as used, partly used or not used, and how many it did not rate;
-- **jobs handed off by cause**, for historical attribution. Only fresh jobs count. A resume inherits the cause.
+- **jobs handed off by cause** counts fresh jobs labeled `limit`, `account-week` or `codex-surplus`. Other cause values remain in the ledger.
 - **jobs by model** counts all recorded jobs, including resumes. A missing
   model name counts under `Codex default`.
 - **launches stopped at the Codex stop** counts guard refusals. These

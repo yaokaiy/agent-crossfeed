@@ -42,7 +42,7 @@ READ_ROLE = " Do not change any project file. You may write temporary files."
 WRITE_ROLE = " Change files only inside that directory and run the check the brief states."
 PREAMBLE_READ = PREAMBLE_RULES + PREAMBLE_FORMAT + READ_ROLE
 PREAMBLE_WRITE = PREAMBLE_RULES + PREAMBLE_FORMAT + WRITE_ROLE
-VERSION = "0.5.2"
+VERSION = "0.6.0"
 
 
 # Returned by _execute_job in place of an exit status when codex was not found.
