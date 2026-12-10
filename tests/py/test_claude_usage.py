@@ -221,7 +221,7 @@ class ClaudeUsageTests(CrossfeedCase):
         cache = self.home / "claude-usage.json"
         self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o600)
         cached = json.loads(cache.read_text())
-        self.assertEqual(set(cached), {"read_at", "result"})
+        self.assertEqual(set(cached), {"read_at", "result", "admission"})
         self.assertNotIn("age_s", cached["result"])
         for broken in ("not json", "", "[]", '{"read_at":0,"result":{}}'):
             with self.subTest(broken=broken):

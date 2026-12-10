@@ -114,8 +114,8 @@ class QuotaTests(CrossfeedCase):
             return {"minutes": 10080, "used_percent": used, "resets_at": resets_at}
 
         self.assertEqual(crossfeed._window_stop(week(0, reset), 85, now), 98.125)
-        self.assertIsNone(crossfeed._stop_reason([week(98.124, reset)], False, 85, now))
-        self.assertTrue(crossfeed._stop_reason([week(98.125, reset)], False, 85, now).startswith(
+        self.assertIsNone(crossfeed._stopping_windows([week(98.124, reset)], False, 85, now)[0])
+        self.assertTrue(crossfeed._stopping_windows([week(98.125, reset)], False, 85, now)[0].startswith(
             "Codex weekly 98.125% used, at or above the 98.125% stop (resets "))
         # The same literal fixtures as tests/ts/policy.pressure.test.ts, so the hook and the dispatcher agree.
         for stop, resets_at, expected in ((0.2, now + 2, 99.99967), (85, now + 0.875 * 86400, 98.125),
@@ -127,17 +127,17 @@ class QuotaTests(CrossfeedCase):
         self.assertEqual(crossfeed._window_stop({"minutes": 1e308, "used_percent": 0, "resets_at": None}, 85, now), 85)
         self.assertEqual(crossfeed._window_stop(week(0, 1e308), 85, now), 85)
         windows = crossfeed.parse_rate_limits({"secondary": {"windowDurationMins": 1e308, "usedPercent": 90, "resetsAt": 1e308}})
-        self.assertIn("at or above the 85% stop", crossfeed._stop_reason(windows, False, 85, now))
-        self.assertIn("at or above the 85.1234% stop", crossfeed._stop_reason([week(85.1234, None)], False, 85.1234, now))
-        self.assertIsNone(crossfeed._stop_reason([week(85.1231, None)], False, 85.1234, now))
-        self.assertIn("at or above the 0.0001% stop", crossfeed._stop_reason([week(0.0001, None)], False, 0.0001, now))
+        self.assertIn("at or above the 85% stop", crossfeed._stopping_windows(windows, False, 85, now)[0])
+        self.assertIn("at or above the 85.1234% stop", crossfeed._stopping_windows([week(85.1234, None)], False, 85.1234, now)[0])
+        self.assertIsNone(crossfeed._stopping_windows([week(85.1231, None)], False, 85.1234, now)[0])
+        self.assertIn("at or above the 0.0001% stop", crossfeed._stopping_windows([week(0.0001, None)], False, 0.0001, now)[0])
         for stop in (0.1, 0.2, 85.5):
             for resets_at in (None, now + 7 * 86400, now + 14 * 86400):
                 with self.subTest(stop=stop, resets_at=resets_at):
                     self.assertEqual(crossfeed._window_stop(week(0, resets_at), stop, now), stop)
-                    self.assertIsNone(crossfeed._stop_reason([week(stop * 0.99, resets_at)], False, stop, now))
+                    self.assertIsNone(crossfeed._stopping_windows([week(stop * 0.99, resets_at)], False, stop, now)[0])
                     self.assertIn("at or above the {:g}% stop".format(stop),
-                                  crossfeed._stop_reason([week(stop, resets_at)], False, stop, now))
+                                  crossfeed._stopping_windows([week(stop, resets_at)], False, stop, now)[0])
 
     def test_unknown_quota_proceeds_and_resumed_launch_is_guarded(self):
         result = self.run_with_limits({})

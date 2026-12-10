@@ -442,8 +442,9 @@ plugin.
   subagent call the plugin decides unless the mode is `off` (`decision`: the
   call's type and model, the first 100 characters of its description, the
   brief's length, the tier, the outcome and its reason, and the readings it
-  rested on; best effort, a failed write is logged), and one per rating of a
-  successful job's result (`use`; the last one counts). A check records the
+  rested on; best effort, a failed write is logged), one per rating of a
+  successful job's result (`use`; the last one counts), and one per valid
+  `decide` request (`admission`, below). A check records the
   program's name, not its arguments. A job records the `--brief-file` it
   was given, which links a hand-off's decision to the job started from it,
   and, when `--session` is omitted, the session in `CLAUDE_CODE_SESSION_ID`.
@@ -502,6 +503,135 @@ A checked path is stale when its modification time in epoch nanoseconds
 is strictly later than `started` converted to epoch nanoseconds. Older
 ledger entries without labels still count in `report`.
 
+## Other hosts: `decide`
+
+A host other than Claude Code, such as an orchestrator that starts Claude
+and Codex workers, can ask the dispatcher before each start whether to run
+it as planned, move it to the other provider, or wait. `decide` keeps
+nothing between calls except the reading caches and one ledger row. It has
+none of the plugin's pace, pressure, breaker or reminders, so a burst that
+fills the 5-hour window between two calls is not caught early.
+
+### Contract 1
+
+`python3 -I crossfeed.py decide` reads one JSON object on standard input
+and prints one JSON object. A leading UTF-8 BOM is accepted. Times are
+epoch milliseconds. Every answer exits 0, including an error answer
+`{"contract": 1, "error": "..."}`; exit 2 means standard input could not be
+read. Unknown request fields are ignored. An unknown contract version or an
+invalid field gives an error answer, probes nothing and writes no row.
+
+| Field | Type, default | Meaning |
+| --- | --- | --- |
+| `contract` | 1, required | |
+| `host` | string of 1-64 characters, required | recorded in the row |
+| `session` | string or null | recorded in the row |
+| `provider` | `claude` or `codex`, required | what the host plans to start |
+| `model`, `effort` | string or null | the planned model and effort, for the planned provider |
+| `claudeFallbackModel` | string or null | the Claude model to start if Codex work moves to Claude; null is the host's default |
+| `movable` | bool, false | the host allows the other provider |
+| `background` | bool, true | a worker, not the user's foreground session |
+| `description` | string, "" | short title, used for the tier |
+| `brief` | non-empty string, required | the task text, used for the tier |
+| `kind` | `task`, `review`, `research` or null | for the Codex model table (see **Model and effort** above); with null, tier A is execution and tiers B and C are judgment |
+| `stakes` | `routine` or `important`, routine | for the Codex model table |
+| `codexStopPercent`, `shedPercent` | number in (0, 100], 85 | as the plugin options |
+
+The answer:
+
+- `contract`: 1. `action`: `run`, `route` or `defer`. `provider`: where to
+  start; for `defer`, the planned one.
+- `model`, `effort`: what to start with; null means the host's default. A
+  `defer` echoes the planned values. Call `decide` again before the
+  deferred start, because `until` may be the other provider's reset.
+- `until`: for `defer`, the retry time, or null when none is known; null
+  for the other actions.
+- `tier`, `fitReason` (from section 2) and `reason`.
+- `codex`: `status` (`read` or `unavailable`); `stopped`, a boolean that
+  is false when the reading is unavailable; and `g`, `stopReason`,
+  `weeklyPercent` (the longest reported window over 360 minutes), `readAt`
+  and `problem`, each null when unknown.
+- `claude`: `fiveHour` and `sevenDay`, each `{"status": "read",
+  "percentUsed", "resetsAt"}`, `{"status": "absent"}` or `{"status":
+  "unavailable", "problem"}`; and `modelBucket` for the Claude model that
+  would start: null, or `{"family", "state", "percentUsed", "resetsAt"}`.
+
+A window missing from a readable `/usage` is absent: some plans have no
+5-hour window, and the rules that need a window are then inactive. A
+probe that failed is unavailable.
+
+### The decision for other hosts
+
+- **Claude block:** a background start while the 5-hour window is at or
+  above `shedPercent` and its reading has not expired (section 3, without
+  the pace rule), or a start on a model whose family limit is `full`
+  (section 5), or any start while the 7-day (all models) window is at 100%
+  and has not reset. A full family or a full week blocks, because a start
+  then fails at once. The plugin can refuse background starts at the
+  five-hour shed threshold and can notify on a full model family. The
+  block for a full all-models week applies to `decide`. A model with no
+  known family has no family block.
+- **Codex stopped:** the dispatcher's launch guard over the same reading.
+  `run` and `decide` call the same function.
+- **Codex headroom `g`:** as section 4, from the same reading. As in the
+  plugin, a reading dated more than 5 minutes ahead is unavailable, and one
+  dated less than that counts as read now. `g` and stopped are computed
+  separately, so a reading more than 15 minutes old can stop a start while
+  `g` is unknown.
+
+For a planned Claude start: if the host allows a move, the tier is A or B,
+the Codex table gives a model, and either `g > 0` or a Claude block stops
+the start while Codex is not stopped, `route` to Codex with the table's
+model and effort; else `defer` on a Claude block; else `run`. For a
+planned Codex start: if Codex is stopped, the host allows a move and the
+fallback Claude model has no Claude block, `route` to Claude with that
+model and the default effort; else `defer` if Codex is stopped; else
+`run`, filling a null model or effort from the Codex table. An error from
+the table never changes the order: the move to Codex is skipped, or the
+start keeps the planned values, and the error goes into `reason`.
+
+Claude's retry time is the latest reset among its active blocks, or
+unknown when one of them has none. Codex's retry time is the first whole
+minute after the decision at which the launch guard passes on the same
+reading. A window longer than 6 hours has a rising stop (section 4), so
+this can come hours before its reset. When no minute passes before the
+latest reset of the windows that stop Codex, the retry time is that
+reset. A stopping window with no reset, and Codex's limit flag, which
+names no window, leave it unknown. `until` is the earliest known retry
+time of the planned provider and, when the start may move there, of the
+other provider. Both assume use does not grow.
+
+### Readings
+
+`decide` takes no readings from the host. It reads Codex as `quota` does,
+and Claude through the `/usage` probe of section 5, whose parser also
+reads `Current session` (the 5-hour window) and `Current week (all
+models)` (the 7-day window) for this command. The cache entry keeps the
+`result` that `claude-usage` returns and the plugin reads, unchanged, and
+adds an `admission` part with the two windows. That part is kept 5 minutes
+when read and 1 minute when the probe failed or its text had no known
+line. `decide` treats an entry without `admission` as a miss and probes
+again. A reading that cannot be had never blocks or moves a start.
+
+Each answer to a valid request appends one `admission` row: `host`,
+`session`, the `planned` provider, `movable`, `background`, `action`,
+`provider`, `until`, `model`, `tier`, `reason`, `codex_g`, `codex_weekly`,
+`five_hour`, `seven_day` and `bucket_state`. A failed write leaves the
+answer unchanged.
+
+### One rule set in two runtimes
+
+The rules `decide` shares with the plugin (tier and reason, the stop line,
+headroom, the 5-hour shed and expiry, family state, family lookup and the
+two default percentages) exist in `hooks/policy.ts` and in the dispatcher.
+`tests/conformance/policy-v1.json` holds cases for each, with expected
+values written by `tests/conformance/generate.mjs` from the TypeScript
+functions. The Python suite checks the dispatcher against the file, and
+`make test` and a CI job rerun the generator with `--check`, which fails
+when the committed file differs. The Python regexes follow JavaScript's:
+ASCII `\b`, `\w` and case folding, `.` not matching `\r`, U+2028 or U+2029,
+and lengths counted in UTF-16 code units.
+
 ## Architecture
 
 Ports and adapters.
@@ -513,11 +643,12 @@ Ports and adapters.
 | `hooks/config.ts` | options with defaults and validation |
 | `hooks/core.ts` | the session state machine, engine-free |
 | `hooks/register.ts` | the only code that touches Claude Code's hook API |
-| `scripts/crossfeed.py` | execution, quota reading, ledger |
+| `scripts/crossfeed.py` | execution, quota reading, ledger, `decide` for other hosts |
 
 Claude Code's function-hook API is early access. Keeping every decision out
-of `register.ts` means an API change touches one thin file, and a second
-adapter for another host can reuse the rest.
+of `register.ts` means an API change touches one thin file. Other hosts
+call the dispatcher's `decide`, which has its own copy of the rules it
+needs, held equal to `policy.ts` by the case file.
 
 The main agent starts ordinary hand-offs as background shell commands.
 They belong to Claude Code's task tracking and survive a plugin reload.
@@ -549,6 +680,7 @@ the original event continue.
 - **launches stopped at the Codex stop** counts guard refusals. These
   launches have no job record.
 - **nudges** counts historical balance notices, stretch reminders and context notices.
+- **admissions** counts `decide` answers by host and action, when there are any.
 
 Compare a week with crossfeed against a week without. Time locked out
 should fall; most checked jobs should pass their first check in each tier;

@@ -51,10 +51,27 @@ CODEX_NOT_FOUND = -127
 
 CLAUDE_PATHS = ("~/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude")
 MODEL_FAMILIES = ("fable", "opus", "sonnet", "haiku")
+MINUTE_MS = 60000
+CODEX_STOP_PERCENT = 85
+SHED_PERCENT = 85
 ARTIFACT_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 USAGE_LINE = re.compile(
     r"^\s*Current week \((?P<label>[^)]+)\):\s*(?P<pct><1|\d+(?:\.\d+)?)%\s*used\s*"
     r"(?:[·|\-]\s*)?resets\s+(?P<when>.+?)\s*$", re.IGNORECASE)
+
+# Claude Code 2.1 prints "Current week (all models): 7% used · day 1 of 7 · resets ...", so other
+# segments may come between the percentage and the reset.
+ACCOUNT_USAGE_LINE = re.compile(
+    r"^\s*Current (?P<window>session|week \(all models\)):\s*(?P<pct><1|\d+(?:\.\d+)?)%\s*used\b"
+    r"(?P<tail>.*)$", re.IGNORECASE)
+ACCOUNT_RESET = re.compile(r"\bresets\s+(?P<when>.+?)\s*$", re.IGNORECASE)
+SESSION_USED = re.compile(r"^\s*Current session:\s*(?:<1|\d+(?:\.\d+)?)%\s*used\b",
+                          re.IGNORECASE | re.MULTILINE)
+
+
+def _family_of(model):
+    name = (model or "").lower()
+    return next((family for family in MODEL_FAMILIES if family in name), None)
 
 
 def resolve_claude() -> str:
@@ -134,7 +151,7 @@ def parse_usage_text(text: str, now: datetime.datetime) -> list:
         if not math.isfinite(percent):
             continue
         buckets.append({"label": label,
-                        "family": next((family for family in MODEL_FAMILIES if family in label.lower()), None),
+                        "family": _family_of(label),
                         "used_percent": percent, "resets_at": parse_reset(match["when"], now)})
     return buckets
 
@@ -165,13 +182,54 @@ def _probe_claude_usage(directory, timeout_s):
         text = _clean_usage_text(value["result"])
     now = datetime.datetime.fromtimestamp(time.time(), datetime.timezone.utc)
     buckets = parse_usage_text(text, now)
-    if not buckets and not re.search(r"^\s*Current session:\s*(?:<1|\d+(?:\.\d+)?)%\s*used\b",
-                                     text, re.IGNORECASE | re.MULTILINE):
-        raise ValueError("claude usage has no matching lines")
-    return {"source": "usage", "error": None, "buckets": buckets}
+    # 0.6 considers a model bucket or a session prefix a success, even without a reset.
+    if buckets or SESSION_USED.search(text):
+        result = {"source": "usage", "error": None, "buckets": buckets}
+    else:
+        result = _usage_failure("claude usage has no matching lines")
+    windows = {}
+    for line in text.splitlines():
+        match = ACCOUNT_USAGE_LINE.fullmatch(line)
+        if match:
+            percent = 0.0 if match["pct"] == "<1" else float(match["pct"])
+            if math.isfinite(percent):
+                key = "fiveHour" if match["window"].lower() == "session" else "sevenDay"
+                when = ACCOUNT_RESET.search(match["tail"])
+                reset = parse_reset(when["when"] if when else "", now)
+                windows[key] = {"status": "read", "percentUsed": percent, "resetsAt": _milliseconds(reset)}
+    if windows or buckets:
+        admission = {"status": "read", "fiveHour": windows.get("fiveHour", {"status": "absent"}),
+                     "sevenDay": windows.get("sevenDay", {"status": "absent"})}
+    else:
+        admission = {"status": "unavailable", "problem": "claude usage has no matching lines"}
+    return result, admission
 
 
-def _cached_claude_usage(path, now):
+def _usage_failure(problem):
+    return {"source": "none", "buckets": [], "error": " ".join(str(problem).splitlines())}
+
+
+def _valid_admission(admission):
+    if not isinstance(admission, dict):
+        return False
+    if admission.get("status") == "unavailable":
+        return isinstance(admission.get("problem"), str) and bool(admission["problem"])
+    if admission.get("status") != "read":
+        return False
+    for key in ("fiveHour", "sevenDay"):
+        window = admission.get(key)
+        if not isinstance(window, dict):
+            return False
+        if window.get("status") == "absent":
+            continue
+        if (window.get("status") != "read" or not _finite_number(window.get("percentUsed"))
+                or "resetsAt" not in window
+                or (window["resetsAt"] is not None and not _finite_number(window["resetsAt"]))):
+            return False
+    return True
+
+
+def _cached_claude_usage(path, now, for_admission):
     try:
         cached = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(cached, dict) or not _finite_number(cached.get("read_at")):
@@ -193,19 +251,25 @@ def _cached_claude_usage(path, now):
             if (not isinstance(bucket, dict) or not isinstance(bucket.get("label"), str)
                     or not bucket["label"].strip() or bucket.get("family") not in (*MODEL_FAMILIES, None)
                     or not _finite_number(bucket.get("used_percent")) or bucket["used_percent"] < 0
-                    or (bucket.get("resets_at") is not None and type(bucket["resets_at"]) is not int)):
+                    or (bucket.get("resets_at") is not None and type(bucket["resets_at"]) is not int)
+                    or (for_admission and not {"family", "resets_at"}.issubset(bucket))):
                 return None
             if bucket.get("resets_at") is not None and bucket["resets_at"] <= now:
                 return None
         age = now - cached["read_at"]
-        if 0 <= age < (300 if result["source"] == "usage" else 60):
-            return dict(result, age_s=int(age))
+        success = result["source"] == "usage"
+        if for_admission:
+            if not _valid_admission(cached.get("admission")):
+                return None
+            success = cached["admission"]["status"] == "read"
+        if 0 <= age < (300 if success else 60):
+            return cached
     except (OSError, ValueError, UnicodeError):
         pass
     return None
 
 
-def read_claude_usage(fresh: bool = False, timeout_s: float = 20.0) -> dict:
+def _read_usage_envelope(fresh=False, timeout_s=20.0, for_admission=False):
     if not _finite_number(timeout_s) or timeout_s <= 0:
         raise ValueError("timeout must be a positive finite number")
     try:
@@ -215,20 +279,22 @@ def read_claude_usage(fresh: bool = False, timeout_s: float = 20.0) -> dict:
             fcntl.flock(lock, fcntl.LOCK_EX)
             # Another session may have refreshed the cache while we waited.
             read_at = time.time()
-            cached = None if fresh else _cached_claude_usage(path, read_at)
+            cached = None if fresh else _cached_claude_usage(path, read_at, for_admission)
             if cached is not None:
-                return cached
+                return cached, int(read_at - cached["read_at"])
             try:
-                result = _probe_claude_usage(directory, timeout_s)
+                result, admission = _probe_claude_usage(directory, timeout_s)
             except (OSError, ValueError, UnicodeError) as error:
-                result = {"source": "none", "buckets": [], "error": " ".join(str(error).splitlines())}
+                result = _usage_failure(error)
+                admission = {"status": "unavailable", "problem": result["error"]}
+            envelope = {"read_at": read_at, "result": result, "admission": admission}
             temporary = None
             try:
                 with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                                  delete=False) as stream:
                     temporary = Path(stream.name)
                     os.fchmod(stream.fileno(), 0o600)
-                    json.dump({"read_at": read_at, "result": result}, stream, ensure_ascii=False)
+                    json.dump(envelope, stream, ensure_ascii=False)
                     stream.write("\n")
                     stream.flush()
                     os.fsync(stream.fileno())
@@ -242,8 +308,15 @@ def read_claude_usage(fresh: bool = False, timeout_s: float = 20.0) -> dict:
                     except OSError:
                         pass
     except (OSError, ValueError, UnicodeError) as error:
-        result = {"source": "none", "buckets": [], "error": " ".join(str(error).splitlines())}
-    return dict(result, age_s=0)
+        result = _usage_failure(error)
+        envelope = {"read_at": time.time(), "result": result,
+                    "admission": {"status": "unavailable", "problem": result["error"]}}
+    return envelope, 0
+
+
+def read_claude_usage(fresh: bool = False, timeout_s: float = 20.0) -> dict:
+    cached, age = _read_usage_envelope(fresh, timeout_s)
+    return dict(cached["result"], age_s=age)
 
 
 def _claude_usage(args) -> int:
@@ -994,7 +1067,8 @@ def changes(before: dict, after: dict) -> dict:
 
 
 def _fresh_model(args):
-    judge = args.kind in ("review", "research") or (args.kind == "subagent" and args.tier == "B")
+    # `run` accepts tiers A and B; tier C (design judgment) reaches here only from `decide`.
+    judge = args.kind in ("review", "research") or (args.kind == "subagent" and args.tier in ("B", "C"))
     premium = judge or args.stakes == "important"
     variable = "CROSSFEED_JUDGMENT_MODEL" if premium else "CROSSFEED_EXECUTION_MODEL"
     explicit = args.model is not None
@@ -1312,33 +1386,142 @@ def _run_allocated_job(args, job_dir, now, brief, role, resume_thread, interrupt
 def _fine(x):
     """Round a quota stop to a millionth of a percentage point, with the same operations as `fine` in
     hooks/policy.ts, so the hook and the dispatcher draw the same line."""
-    return math.floor(x * 1e6 + 0.5) / 1e6
+    return x if math.isinf(x) else math.floor(x * 1e6 + 0.5) / 1e6
 
 
-def _window_stop(window, stop, now):
-    """The use at which a window stops new jobs. A window over 6 hours keeps 100 - stop points
-    for the user's own Codex work over a whole window, shrinking with the time left to use them,
-    so its stop rises from `stop` at the window's start to 100 at its reset."""
-    if window["minutes"] <= 360:
+def _fit(description, prompt):
+    # These ASCII regexes only distinguish non-ASCII units by their width and line
+    # terminators. Represent each astral character by two non-word UTF-16 units.
+    def units(text):
+        return re.sub(r"[\U00010000-\U0010ffff]", "\ud800\udc00", text)
+
+    prompt = units(prompt)
+    head = units(description or "") + " " + prompt[:300]
+    flags = re.ASCII | re.IGNORECASE
+    if re.search(r"\b(design|architect\w*|ux|ui|front[- ]?end|css|styling|layout|look and feel|"
+                 r"naming|brainstorm\w*)\b", head, flags):
+        return {"tier": "C", "reason": "design or front-end judgment"}
+    if not re.search(r"\b(pytest|unittest|npm (run )?test|pnpm (run )?test|yarn test|cargo test|go test|"
+                     r"make (test|check)|tox|jest|vitest|mvn test|gradle test|ctest|rspec|claude plugin test)\b",
+                     prompt, flags):
+        return {"tier": "B", "reason": "no check command"}
+    if re.search(r"\b(implement\w*|refactor\w*|migrat\w+|rename|port|convert|fix\w* (the )?(failing|broken)|"
+                 r"make ([^\r\n\u2028\u2029]{0,40} )?pass|reproduc\w+|bisect|triage|logs?|flaky|upgrade|bump)\b",
+                 head + prompt, flags):
+        return {"tier": "A", "reason": "has a check command and is implementation-type work"}
+    return {"tier": "B", "reason": "not implementation-type work"}
+
+
+def _stop_line(minutes, left_ms, stop):
+    if minutes <= 360:
         return 90
-    # Whole milliseconds, clamped then rounded as in the hook, so a window with none elapsed stops at
-    # exactly `stop` and huge values never reach an integer conversion.
-    length = window["minutes"] * 60000
-    if not math.isfinite(length):
+    length = minutes * MINUTE_MS
+    if not _finite_number(length):
         return _fine(stop)
-    reset = window.get("resets_at")
-    left = length if reset is None else math.floor(min(length, max(0, (reset - now) * 1000)) + 0.5)
+    left = length if left_ms is None else math.floor(min(length, max(0, left_ms)) + 0.5)
     return _fine(stop + (100 - stop) * (length - left) / length)
 
 
-def _stop_reason(windows, limit_reached, stop, now):
+def _window_stop(window, stop, now):
+    # Keep the 0.6 order of operations: subtract seconds before converting the difference.
+    reset = window.get("resets_at")
+    return _stop_line(window["minutes"], None if reset is None else (reset - now) * 1000, stop)
+
+
+def _codex_stop(window, stop, now):
+    reset = window.get("resetsAt")
+    return _stop_line(float(window["minutes"]), None if reset is None else reset - now, stop)
+
+
+def _known_headroom(codex, stop, now):
+    if codex is None or abs(now - codex["readAt"]) > 15 * MINUTE_MS:
+        return None
+    if codex["limitReached"]:
+        return 0
+    margins = []
+    for window in codex["windows"]:
+        reset = window.get("resetsAt")
+        if reset is not None and reset <= now:
+            continue
+        threshold = _codex_stop(window, stop, now)
+        margin = threshold - window["usedPercent"]
+        if window["minutes"] <= 360:
+            margins.append(int(margin > 0))
+        else:
+            days = 7 if reset is None else (reset - now) / (1440 * MINUTE_MS)
+            scale = 10 + 10 * min(1, max(0, days / 7))
+            margins.append(_fine(min(1, max(0, margin / scale))))
+    return min(margins, default=None)
+
+
+def _hand_off(tier, g, mode):
+    return mode != "off" and g is not None and g > 0 and tier != "C"
+
+
+def _short_window(observed, now, shed):
+    if observed is None:
+        return None
+    reset = observed.get("resetsAt")
+    if now >= (observed["at"] + 10 * MINUTE_MS if reset is None else reset):
+        return None
+    return observed["percentUsed"] >= shed
+
+
+def _bucket_state(used, read_at, now, reset, seven_day_reset):
+    if reset is None:
+        reset = seven_day_reset
+    if now - read_at > 20 * MINUTE_MS or read_at - now > 5 * MINUTE_MS or (reset is not None and now >= reset):
+        return "unknown"
+    if used >= 100:
+        return "full"
+    line = None if reset is None else 100 * min(1, max(0, 1 - (reset - now) / (10080 * MINUTE_MS)))
+    return "ahead" if used >= 80 or (line is not None and used >= line + 5) else "ok"
+
+
+def _weekly_percent(windows):
+    weekly = max((w for w in windows if w["minutes"] > 360), key=lambda w: w["minutes"], default=None)
+    return weekly["used_percent"] if weekly else None
+
+
+def _retry_time(lifts):
+    """A provider is free again when its last block lifts; one block with no known lift leaves it unknown."""
+    if not lifts or None in lifts:
+        return None
+    return max(lifts)
+
+
+def _first_pass(passes, now, end):
+    """The first whole minute after `now` and before `end` at which `passes` holds, else `end`. Milliseconds.
+    `passes` fails at `now` and, once it holds, holds until `end`: on a fixed Codex reading each gate only
+    relaxes with time, since stop lines rise and windows drop out at their reset."""
+    if end is None:
+        return None
+    last = int(-((now - end) // MINUTE_MS)) - 1
+    if last < 1 or not passes(now + last * MINUTE_MS):
+        return end
+    low, high = 0, last  # fails at low minutes, holds at high minutes
+    while high - low > 1:
+        middle = (low + high) // 2
+        if passes(now + middle * MINUTE_MS):
+            high = middle
+        else:
+            low = middle
+    return now + high * MINUTE_MS
+
+
+def _stopping_windows(windows, limit_reached, stop, now):
     if limit_reached and windows:
-        return "Codex reported its limit"
+        return "Codex reported its limit", None
+    reason = None
+    lifts = []
     for window in windows:
-        short = window["minutes"] <= 360
         threshold = _window_stop(window, stop, now)
         if window["used_percent"] < threshold:
             continue
+        lifts.append(window.get("resets_at"))
+        if reason is not None:
+            continue
+        short = window["minutes"] <= 360
         label = "{:g}-hour".format(window["minutes"] / 60) if short else "weekly"
         reason = "Codex {} {}% used, at or above the {}% stop".format(
             label, str(window["used_percent"]).removesuffix(".0"),
@@ -1349,28 +1532,34 @@ def _stop_reason(windows, limit_reached, stop, now):
                 reason += reset.strftime(" (resets %Y-%m-%d %H:%M UTC)")
             except (OSError, OverflowError, ValueError):
                 pass  # Unprintable timestamps don't invalidate the quota percentage.
-        return reason
-    return None
+    return reason, _retry_time(lifts)
 
 
-def _launch_stopped(args, quota, now):
-    if quota["source"] == "none" or quota["age_s"] < -300:
-        if not args.json:
-            print("crossfeed: Codex quota is unknown; proceeding.", file=sys.stderr)
-        return None
+def _quota_stop(quota, stop, now):
+    """The run guard, including its clock-skew tolerance. All timestamps here are seconds."""
+    unknown = quota["source"] == "none" or quota["age_s"] < -300
+    if unknown:
+        return {"unknown": True, "reason": None, "retry": None, "weekly": None}
     fresh = quota["age_s"] <= 900
     windows = []
     for window in quota["windows"]:
         reset = window.get("resets_at")
         if (reset is None and fresh) or (reset is not None and reset > now):
             windows.append(window)
-    reason = _stop_reason(windows, fresh and quota["limit_reached"], args.codex_stop, now)
+    reason, retry = _stopping_windows(windows, fresh and quota["limit_reached"], stop, now)
+    return {"unknown": False, "reason": reason, "retry": retry, "weekly": _weekly_percent(windows)}
+
+
+def _launch_stopped(args, quota, now):
+    guard = _quota_stop(quota, args.codex_stop, now)
+    if guard["unknown"] and not args.json:
+        print("crossfeed: Codex quota is unknown; proceeding.", file=sys.stderr)
+    reason = guard["reason"]
     if reason is None:
         return None
-    weekly = max((w for w in windows if w["minutes"] > 360), key=lambda w: w["minutes"], default=None)
     append_ledger({"type": "stop", "session": args.session or None, "kind": args.kind, "tier": args.tier,
                    "resume_of": args.resume, "reason": reason,
-                   "codex_weekly": weekly["used_percent"] if weekly else None})
+                   "codex_weekly": guard["weekly"]})
     return "not started: {}. Do this work yourself.".format(reason)
 
 
@@ -1491,6 +1680,198 @@ def _stash(args) -> int:
 
 def _reject_json_constant(constant):
     raise ValueError("invalid JSON constant: {}".format(constant))
+
+
+def _admission_request(raw):
+    data = json.loads(raw.decode("utf-8-sig"), parse_constant=_reject_json_constant)
+    if not isinstance(data, dict) or type(data.get("contract")) is not int or data["contract"] != 1:
+        raise ValueError("expected an object with contract 1")
+    if not isinstance(data.get("host"), str) or not 1 <= len(data["host"]) <= 64:
+        raise ValueError("host must be a string of 1 to 64 characters")
+    if not isinstance(data.get("brief"), str) or not data["brief"]:
+        raise ValueError("brief must be a non-empty string")
+    request = {"host": data["host"], "brief": data["brief"]}
+    for field, default, choices in (("provider", None, ("claude", "codex")),
+                                    ("kind", None, (None, "task", "review", "research")),
+                                    ("stakes", "routine", ("routine", "important"))):
+        value = data.get(field, default)
+        if value not in choices:
+            raise ValueError("invalid " + field)
+        request[field] = value
+    for field in ("session", "model", "effort", "claudeFallbackModel"):
+        value = data.get(field)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(field + " must be a string or null")
+        request[field] = value
+    request["description"] = data.get("description", "")
+    if not isinstance(request["description"], str):
+        raise ValueError("description must be a string")
+    for field, default in (("background", True), ("movable", False)):
+        request[field] = data.get(field, default)
+        if not isinstance(request[field], bool):
+            raise ValueError(field + " must be a boolean")
+    for field, default in (("codexStopPercent", CODEX_STOP_PERCENT), ("shedPercent", SHED_PERCENT)):
+        value = data.get(field, default)
+        if not _finite_number(value) or not 0 < value <= 100:
+            raise ValueError(field + " must be a number in (0, 100]")
+        request[field] = value
+    return request
+
+
+def _milliseconds(seconds):
+    if seconds is None:
+        return None
+    # Large finite floats are already integers. Keep their product JSON-serializable.
+    if abs(seconds) >= 2 ** 53:
+        return int(seconds) * 1000
+    return seconds * 1000
+
+
+def _codex_admission(quota, stop, probe_time):
+    now = int(probe_time * 1000)
+    guard = _quota_stop(quota, stop, probe_time)
+    reading = None
+    problem = quota["error"] or quota["app_server_error"]
+    # As the plugin's adapter: the guard's unknown reading is no reading, and one dated ahead counts as now.
+    if not guard["unknown"]:
+        windows = [{"minutes": w["minutes"], "usedPercent": w["used_percent"],
+                    "resetsAt": _milliseconds(w["resets_at"])} for w in quota["windows"]]
+        reading = {"windows": windows, "limitReached": quota["limit_reached"],
+                   "readAt": now - 1000 * max(0, quota["age_s"])}
+    elif quota["source"] != "none":
+        problem = "Codex reading is dated more than 5 minutes ahead"
+    g = _known_headroom(reading, stop, now)
+    stopped = guard["reason"] is not None
+
+    # The first minute the guard passes on this reading if use does not grow; it holds the reading's age.
+    def runs(t):
+        return _quota_stop(quota, stop, t / 1000)["reason"] is None
+
+    retry = _first_pass(runs, now, _milliseconds(guard["retry"])) if stopped else None
+    return {"status": "read" if reading else "unavailable", "g": g,
+            "stopped": stopped, "stopReason": guard["reason"],
+            "weeklyPercent": _weekly_percent(quota["windows"]) if reading else None,
+            "readAt": reading["readAt"] if reading else None,
+            "problem": problem}, retry
+
+
+def _claude_admission(envelope, model, background, shed, now):
+    admission = envelope["admission"]
+    if admission["status"] == "unavailable":
+        return {"fiveHour": admission, "sevenDay": admission, "modelBucket": None}, {}
+    five, seven = admission["fiveHour"], admission["sevenDay"]
+    read_at = int(envelope["read_at"] * 1000)
+    blocks = {}
+    if background and five["status"] == "read" and _short_window(dict(five, at=read_at), now, shed):
+        blocks["Claude five-hour use is at or above the shed threshold"] = five["resetsAt"]
+    # As a full family: a start on any model fails at once until the account's week resets.
+    if seven["status"] == "read" and seven["percentUsed"] >= 100 and (seven["resetsAt"] is None or now < seven["resetsAt"]):
+        blocks["Claude weekly use (all models) is at 100%"] = seven["resetsAt"]
+    family = _family_of(model)
+    view = None
+    for bucket in reversed(envelope["result"]["buckets"]):  # the plugin keeps a family's last line
+        if family is None or bucket["family"] != family:
+            continue
+        reset = _milliseconds(bucket["resets_at"])
+        week_reset = seven.get("resetsAt")
+        used = bucket["used_percent"]
+        state = _bucket_state(used, read_at, now, reset, week_reset)
+        view = {"family": family, "state": state, "percentUsed": used,
+                "resetsAt": week_reset if reset is None else reset}
+        if state == "full":
+            blocks["Claude {} bucket is full".format(family)] = view["resetsAt"]
+        break
+    return {"fiveHour": five, "sevenDay": seven, "modelBucket": view}, blocks
+
+
+def _admission_model(request, tier, model=None, effort=None):
+    args = argparse.Namespace(kind=request["kind"] or "subagent", stakes=request["stakes"],
+                              tier=tier, model=model, effort=effort)
+    _fresh_model(args)
+    return args.model, args.effort
+
+
+def _admit(request):
+    # Read Codex last so its age and guard use the same clock, even after a cold Claude probe.
+    envelope, _ = _read_usage_envelope(for_admission=True)
+    quota = read_quota()
+    probe_time = time.time()
+    codex, codex_retry = _codex_admission(quota, request["codexStopPercent"], probe_time)
+    planned = request["provider"]
+    model, effort = request["model"], request["effort"]
+    fallback = request["claudeFallbackModel"]
+    claude, blocks = _claude_admission(envelope, model if planned == "claude" else fallback,
+                                       request["background"], request["shedPercent"], int(probe_time * 1000))
+    fit = _fit(request["description"], request["brief"])
+    tier = fit["tier"]
+    answer = {"contract": 1, "action": "run", "provider": planned, "model": model, "effort": effort,
+              "until": None, "tier": tier, "fitReason": fit["reason"], "reason": "run as planned",
+              "codex": codex, "claude": claude}
+    movable = request["movable"]
+    if planned == "claude":
+        reason = ", ".join(blocks)
+        # A start moves to Codex when Codex has headroom, or, like a stopped Codex start moving to Claude,
+        # when Claude blocks it and Codex is not stopped.
+        eager = movable and _hand_off(tier, codex["g"], "auto")
+        if eager or (movable and tier != "C" and blocks and not codex["stopped"]):
+            try:
+                model, effort = _admission_model(request, tier)
+            except ValueError as error:
+                reason = ". ".join(part for part in (reason, str(error)) if part)
+            else:
+                answer.update(action="route", provider="codex", model=model, effort=effort,
+                              reason="Codex has headroom" if eager else reason + "; Codex is not stopped")
+                return answer
+        if not blocks:
+            if reason:
+                answer["reason"] = reason
+            return answer
+    elif codex["stopped"]:
+        reason = codex["stopReason"]
+        if movable and not blocks:
+            answer.update(action="route", provider="claude", model=fallback, effort=None, reason=reason)
+            return answer
+    else:
+        try:
+            answer["model"], answer["effort"] = _admission_model(request, tier, model, effort)
+        except ValueError as error:
+            answer["reason"] = str(error)
+        return answer
+
+    retries = []
+    if planned == "claude" or movable:
+        retries.append(_retry_time(list(blocks.values())))
+    if planned == "codex" or (movable and tier in ("A", "B")):
+        retries.append(codex_retry)
+    answer.update(action="defer", reason=reason, until=min((t for t in retries if t is not None), default=None))
+    return answer
+
+
+def _decide(args):
+    try:
+        raw = sys.stdin.buffer.read()
+    except (AttributeError, OSError, ValueError):
+        print(json.dumps({"contract": 1, "error": "could not read stdin"}))
+        return 2
+    try:
+        request = _admission_request(raw)
+    except (ValueError, RecursionError) as error:
+        print(json.dumps({"contract": 1, "error": str(error)}))
+        return 0
+    answer = _admit(request)
+    claude, codex = answer["claude"], answer["codex"]
+    try:
+        append_ledger({"type": "admission", "host": request["host"], "session": request["session"],
+                       "planned": request["provider"], "movable": request["movable"], "background": request["background"],
+                       "action": answer["action"], "provider": answer["provider"], "until": answer["until"],
+                       "model": answer["model"], "tier": answer["tier"], "reason": answer["reason"],
+                       "codex_g": codex["g"], "codex_weekly": codex["weeklyPercent"],
+                       "five_hour": claude["fiveHour"].get("percentUsed"), "seven_day": claude["sevenDay"].get("percentUsed"),
+                       "bucket_state": (claude["modelBucket"] or {}).get("state")})
+    except (OSError, UnicodeError):
+        pass  # A host can still use its answer when recording fails.
+    print(json.dumps(answer))
+    return 0
 
 
 def _decision_record(data):
@@ -1944,7 +2325,7 @@ def fold(records: list, since: datetime.datetime) -> dict:
         "tokens": 0, "median_wall_s": None, "unchecked": 0,
         "limit_jobs": 0, "account_week_jobs": 0, "codex_surplus_jobs": 0,
         "by_model": {}, "stops": 0, "nudges": dict.fromkeys(COUNTED_NUDGES, 0),
-        "spawns": None, "breaker": None,
+        "spawns": None, "breaker": None, "admissions": {},
         "decisions": {"total": 0, "ineligible": 0, "handed_off": 0, "run": 0, "stayed": 0},
         "used": {"yes": 0, "partly": 0, "no": 0, "unrated": 0},
     }
@@ -1983,6 +2364,10 @@ def fold(records: list, since: datetime.datetime) -> dict:
                 summary["locked_s"] += max(0, int((reset - timestamp).total_seconds()))
         elif record.get("type") == "decision":
             _fold_decision(summary["decisions"], record, briefs)
+        elif kind == "admission" and isinstance(record.get("host"), str) and record.get("action") in ("run", "route", "defer"):
+            counts = summary["admissions"].setdefault(record["host"], {})
+            action = record["action"]
+            counts[action] = counts.get(action, 0) + 1
         elif record.get("type") == "stop":
             summary["stops"] += 1
         elif record.get("type") == "nudge" and record.get("kind") in COUNTED_NUDGES:
@@ -2019,6 +2404,12 @@ def _report_text(summary, days):
             "agent starts: " + (", ".join(origins) or "none"),
             "breaker stops: {stopped} stopped, {denied} denied, {error} errors".format(**breaker),
         ]
+    if summary["admissions"]:
+        hosts = []
+        for host, counts in sorted(summary["admissions"].items()):
+            actions = ", ".join("{} {}".format(action, counts[action]) for action in sorted(counts))
+            hosts.append("{} ({})".format(json.dumps(host), actions))
+        background.append("admissions: " + ", ".join(hosts))
     return "\n".join([
         "crossfeed report, last {} days".format(days),
         "lockouts: {}; locked: {}h{:02d}m; unknown resets: {}".format(
@@ -2056,6 +2447,7 @@ def main(argv) -> int:
     parser = argparse.ArgumentParser(prog="crossfeed")
     parser.add_argument("--version", action="version", version="crossfeed " + VERSION)
     subcommands = parser.add_subparsers(dest="command", required=True)
+    subcommands.add_parser("decide").set_defaults(handler=_decide)
     usage = subcommands.add_parser("claude-usage")
     usage.add_argument("--fresh", action="store_true")
     usage.add_argument("--timeout", type=float, default=20.0, metavar="SECONDS")
@@ -2098,7 +2490,7 @@ def main(argv) -> int:
     run.add_argument("--stakes", choices=("routine", "important"))
     run.add_argument("--owner-ok")
     run.add_argument("--model", default=None)
-    run.add_argument("--codex-stop", type=float, default=85, metavar="PERCENT")
+    run.add_argument("--codex-stop", type=float, default=CODEX_STOP_PERCENT, metavar="PERCENT")
     run.add_argument("--cause")
     run.add_argument("--timeout", type=float, default=30)
     run.add_argument("--resume")

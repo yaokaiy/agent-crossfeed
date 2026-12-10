@@ -4,6 +4,18 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- `decide`, a pre-launch decision for hosts other than Claude Code. It reads one JSON request (contract 1) on standard input and answers `run`, `route` to the other provider with a model and effort, or `defer` with a retry time when one is known. It uses the Codex quota and Claude's `/usage` readings, keeps no state between calls, and appends an `admission` ledger row for each valid request. An invalid request gets an error answer and no row.
+- `report` counts admissions by host and action.
+- `tests/conformance/policy-v1.json` holds cases for the rules that exist in both the plugin and the dispatcher, with expected values generated from the TypeScript functions. `make test-conformance` and a CI job regenerate it with Node and fail on any difference.
+
+### Changed
+
+- The Claude usage cache entry gains an `admission` part with the 5-hour and 7-day windows. `claude-usage` output and the cached `result` are unchanged. `decide` probes again when it finds a 0.6 entry.
+
 ## 0.6.0 - 2026-12-06
 
 ### Added

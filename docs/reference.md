@@ -188,6 +188,24 @@ a `stop` line with its reason before a job directory is created.
 For fresh jobs, `report` counts the three historical cause values `limit`, `account-week` and `codex-surplus`. Other cause values remain in the job ledger. Its “jobs by model” line includes resumes
 and groups jobs without a recorded model name under “Codex default.”
 
+### Other hosts
+
+`decide` answers whether to start a worker as planned, on the other
+provider, or later. Send one JSON object on standard input:
+
+```bash
+printf '%s' '{"contract": 1, "host": "my-orchestrator", "provider": "claude", "movable": true,
+  "description": "Fix flaky test", "brief": "Run pytest and fix the test until it passes."}' \
+  | python3 -I scripts/crossfeed.py decide
+```
+
+An invalid request gets `{"contract": 1, "error": "..."}` with exit 0 and
+writes no row. Otherwise the answer has `action` (`run`, `route` or `defer`), `provider`, `model`
+and `effort` (null means the host's default), `until` (epoch milliseconds
+for a `defer`, or null), the tier and reasons, and the readings it used.
+If the command fails or times out, start as planned. The request fields
+and the rules are in [the design](design.md#other-hosts-decide).
+
 ## Install notes
 
 crossfeed uses Claude Code's function-hook plugin API, which is early access
@@ -237,7 +255,7 @@ To remove it: `claude plugin uninstall agent-crossfeed@agent-crossfeed`.
   a line for each subagent routing decision it could record outside `off`
   mode (the call's type and model, the first 100 characters of its
   description and the brief's length, not the brief), tagged review start, finished job, check,
-  rating, lockout, nudge, stopped launch, agent start and breaker outcome, the saved briefs, each job's brief,
+  rating, lockout, nudge, stopped launch, agent start, breaker outcome and `decide` decision, the saved briefs, each job's brief,
   event log (`events.jsonl`), error log (`stderr.log`), state
   (`state.json`) and result (`result.md`), a cache of Claude usage readings
   (`claude-usage.json`). The dispatcher

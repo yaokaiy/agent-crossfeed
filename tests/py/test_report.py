@@ -353,7 +353,7 @@ class ReportTests(CrossfeedCase):
             "limit_jobs": 1, "account_week_jobs": 1, "codex_surplus_jobs": 1,
             "by_model": {"Codex default": 10, "custom": 2, "gpt-6.2-astra": 2},
             "stops": 1, "nudges": {"balance-on": 1, "balance-off": 1, "stretch": 2, "context": 0},
-            "spawns": None, "breaker": None,
+            "spawns": None, "breaker": None, "admissions": {},
             "decisions": {"total": 0, "ineligible": 0, "handed_off": 0, "run": 0, "stayed": 0},
             "used": {"yes": 0, "partly": 0, "no": 0, "unrated": 12},
         }

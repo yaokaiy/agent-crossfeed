@@ -29,3 +29,13 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Dispatcher tests
         run: python3 -I -m unittest discover -s tests/py -v
+
+  conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+      - name: Check shared policy cases
+        run: node tests/conformance/generate.mjs --check
