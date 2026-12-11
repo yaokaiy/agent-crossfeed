@@ -27,8 +27,7 @@ the other side's tank so that neither runs dry first.
 flowchart TD
     S(["Claude wants to<br/>start a subagent"]) --> F{{"Task fit<br/>(keyword rules)"}}
     F -- "C: design, UX, naming" --> CL["Stays on Claude"]
-    F -- "A: implementation with a check" --> H{{"Codex has headroom?"}}
-    F -- "B: other eligible work" --> H
+    F -- "B: other eligible work" --> H{{"Codex has headroom?"}}
     H -- "yes" --> CX["Handed off to the Codex CLI"]
     H -- "no" --> CL
     CX --> R(["Claude is told to<br/>check the result"])
@@ -36,10 +35,9 @@ flowchart TD
 
 ## How it routes
 
-In `auto`, crossfeed hands off eligible tier A and B calls whenever Codex has positive
-headroom. Tier A requires implementation work with a recognised check command.
-“Run pytest and fix the failing test” qualifies. Research, review and other eligible work
-fall in tier B. Design and front-end judgment keywords select tier C and keep the call on Claude.
+Design and front-end judgment keywords select tier C and keep an eligible call on Claude.
+Other eligible briefs fall in tier B, including research, review and implementation
+with or without a check command. In `auto`, these calls move whenever Codex has positive headroom.
 
 Codex windows of six hours or less stop hand-offs at 90% usage. For a longer window
 the stop rises from `codexStopPercent` (default 85%) to 100% as the reset approaches.
@@ -59,14 +57,17 @@ to hand off checkable work. These reminders require headroom of at least one hal
 At 90% of Claude’s five-hour window, the reserve notice asks Claude to finish the
 current step and leave a hand-off note. Mode `off` pauses steering.
 
-A routine tier A hand-off uses Sol with high effort. A routine tier B hand-off uses
-Astra with high effort. Mark a fresh launch `--stakes important` for work the owner
+A routine subagent hand-off uses the judgment model (Astra by default) with high effort.
+Mark a fresh launch `--stakes important` for work the owner
 calls important, publication, or work that is hard to undo. Important execution uses
 Astra with high effort, and important judgment uses Astra with xhigh effort.
 
 For an acceptance review, supply `--kind review --artifact ID`. Resume the reviewer’s
 thread for up to two checks on fixes. A further review requires the owner’s words
 in `--owner-ok`. The receipt reports the latest successful review.
+If the Codex guard stops a review or Codex ends it at its usage limit, the caller
+reports the work as unreviewed. It must leave the review for a later retry.
+Crossfeed prints a retry time when it can determine one. For other job kinds, do the work yourself. If a running non-review job hits the limit, text output gives that instruction and JSON reports `status` as `limit` with exit 75.
 
 The exact rules and formulas are in [design.md](design.md).
 
@@ -95,8 +96,8 @@ result or ordinary prompt. Mode `off` disables this protection.
   reason in one line.
   `/crossfeed status` shows the readings, the pressure, what would be
   handed off now, and why the last call was or was not.
-- Notices about pressure, model limits and the 5-hour reserve, plus notes when the context
-  reaches 200k and 300k tokens. Hand-off reminders repeat during long
+- Notices about pressure, model limits and the 5-hour reserve, plus a note when the context
+  reaches 200k tokens. Hand-off reminders repeat during long
   hands-on stretches and arrive sooner as the context grows.
 - Model-specific weekly usage, pace and state in status.
 - While the 5-hour window is short, crossfeed refuses new background Claude agents. At the shed line, the breaker tries to stop this conversation’s registered background tasks.
@@ -147,10 +148,11 @@ yet.
 - Hand-offs aim to make lockouts rarer and later. A before and after count
   is not in yet (see [Measured so far](#measured-so-far)), and what the
   hand-offs themselves cost in Claude usage has not been measured.
-- The tiers are keyword heuristics informed by published benchmarks and one
-  practitioner's routing rules, not by your tasks. They will misfile some
-  briefs. `/crossfeed report` shows check results per tier so you can see
-  whether they hold for you.
+- Fit uses keywords drawn from published benchmarks and one practitioner's routing rules.
+  It can misclassify a brief. The report groups first checks and result ratings by job kind.
+- Orca routing covers local starts on default accounts. Parallel workers can share a quota reading.
+  A Claude worker using its default model can encounter a family limit the prefix could not see.
+  See the [Orca rules](design.md#orca-worker-starts).
 - In a very heavy window only part of the usage can move, so a lockout can
   still happen.
 - The breaker acts only on background tasks this conversation registered.
@@ -183,9 +185,9 @@ its own thresholds have not been tuned on measurements yet.
 | Chen, Zaharia and Zou, [FrugalGPT: How to Use Large Language Models While Reducing Cost and Improving Performance](https://arxiv.org/abs/2305.05176) (2023) | Choosing the model per query can cut cost at the same quality. Unlike the paper's cascade, crossfeed routes each call once, because a second attempt would spend quota too. |
 | Taberner-Miller, [ParetoBandit: Budget-Paced Adaptive Routing for Non-Stationary LLM Serving](https://arxiv.org/abs/2604.00136) (2026) | Budget pacing as a closed loop. The pressure controller reacts to a forecast of the window in place of a fixed threshold. |
 | Qin et al., [Pathwise-Budgeted LLM Routing: Online Allocation with K-Bit Tail-Cost Learning](https://arxiv.org/abs/2611.05835) (2026) | One expensive task can exhaust what is left of a budget, so the controller's line for "too fast" is a forecast of 95%, which leaves a margin below a full window. |
-| Samway et al., [Scaling Inference-Time Compute with Teams of Coding Agents](https://arxiv.org/abs/2610.17471) (2026) | What delegation buys depends on the stage that is delegated and on the models in the team. crossfeed judges fit per brief and records outcomes per tier, so its rules can be corrected. |
+| Samway et al., [Scaling Inference-Time Compute with Teams of Coding Agents](https://arxiv.org/abs/2610.17471) (2026) | What delegation buys depends on the stage that is delegated and on the models in the team. Crossfeed judges fit per brief and reports outcomes by job kind. |
 | Xiang et al., [Cross-Model LLM Code Review: Should you use Claude to review Codex or vice versa?](https://arxiv.org/abs/2607.21656) (2026) | In the paper Claude's review raised Codex drafts from 71.6% to 89.7% on 116 tasks, and the reverse order did not pay off. In crossfeed Codex does the work and Claude is told to check the result before reporting it. |
-| Huang et al., [SWE-Shift: Evaluating Coding Agents in Evolving Workspaces](https://arxiv.org/abs/2610.32196) (2026) | Every coding agent the paper tested did worse when the task changed during a run. Tier A asks for a check command in the brief, and briefs that open with design keywords stay on Claude. |
+| Huang et al., [SWE-Shift: Evaluating Coding Agents in Evolving Workspaces](https://arxiv.org/abs/2610.32196) (2026) | Every coding agent the paper tested did worse when the task changed during a run. Crossfeed asks Claude to state the goal, decisions and check command in the brief before handing it off. |
 
 The full source list, including the benchmarks consulted, is in
 [design.md](design.md#references).

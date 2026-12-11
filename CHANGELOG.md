@@ -11,10 +11,25 @@ All notable changes to this project are recorded here. The format follows
 - `decide`, a pre-launch decision for hosts other than Claude Code. It reads one JSON request (contract 1) on standard input and answers `run`, `route` to the other provider with a model and effort, or `defer` with a retry time when one is known. It uses the Codex quota and Claude's `/usage` readings, keeps no state between calls, and appends an `admission` ledger row for each valid request. An invalid request gets an error answer and no row.
 - `report` counts admissions by host and action.
 - `tests/conformance/policy-v1.json` holds cases for the rules that exist in both the plugin and the dispatcher, with expected values generated from the TypeScript functions. `make test-conformance` and a CI job regenerate it with Node and fail on any difference.
+- `orca` checks supported Orca worker starts through `decide`. A start can keep its agent, switch agents when allowed, or be deferred. `orca-skill` prints the coordinator skill. See the [Orca reference](docs/reference.md#orca-workers).
 
 ### Changed
 
 - The Claude usage cache entry gains an `admission` part with the 5-hour and 7-day windows. `claude-usage` output and the cached `result` are unchanged. `decide` probes again when it finds a 0.6 entry.
+- A review refused at the Codex stop or ended by Codex's usage limit is reported as unreviewed. The caller is told to leave it for a retry. Crossfeed prints a retry time when known.
+- Fit keeps design and front-end judgment on Claude. Other eligible briefs may move. Subagent hand-offs use the judgment model, and the refusal's `Why` line shows quota readings.
+- `report` groups first checks, read-result ratings and stopped launches by job kind. It also counts stretch reminders followed within ten minutes by a fresh Codex job from the same session.
+
+### Removed
+
+- The 300k context notice. The 200k notice remains.
+- Tier A. A check command in the brief no longer changes its fit classification.
+
+### Upgrade
+
+Remove `--tier` and its argument from scripted `run` commands. Fit readers
+should accept B or C from `decide` and from new ledger rows that record fit.
+Older rows can still contain tier A. New job and stop rows omit `tier`.
 
 ## 0.6.0 - 2026-12-06
 

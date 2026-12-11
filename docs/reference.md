@@ -17,10 +17,10 @@ Set them with `/plugin configure agent-crossfeed@agent-crossfeed`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `mode` | `auto` | auto routes eligible tier A and B calls whenever Codex has headroom. off stops steering. |
+| `mode` | `auto` | `auto` routes eligible tier B calls whenever Codex has headroom. `off` stops steering. |
 | `eligibleTypes` | `general-purpose,claude` | Comma-separated subagent types whose briefs can be handed to Codex. |
 | `stretchCalls` | `12` | Caps the calculated reminder interval in counted calls and sets the interval when context size is unknown. A closed hand-off gate can delay delivery beyond that interval. |
-| `stretchContextBudget` | `3000000` | Positive token budget used to scale the interval to the current context size. |
+| `stretchContextBudget` | 3,000,000 | Positive token budget used to scale the interval to the current context size. |
 | `codexStopPercent` | `85` | Stop handing off new work when a long Codex quota window reaches this percentage at its start. The stop rises in step with the time elapsed to 100 at the reset. Use a value greater than 0 and at most 100. |
 | `shedPercent` | `85` | Refuse new background Claude agents and try to stop this conversation's registered background tasks when the 5-hour window reaches this percentage. Use a value greater than 0 and at most 100. |
 | `timeoutMinutes` | `30` | Codex execution time limit in minutes for subagent hand-offs. |
@@ -44,7 +44,7 @@ the limit is ahead or used up. The status line also shows account-wide seven-day
 here `brief.md`, and use the job id that `run` prints:
 
 ```bash
-python3 -I scripts/crossfeed.py run --tier A --dir "$PWD" --write < brief.md
+python3 -I scripts/crossfeed.py run --dir "$PWD" --write < brief.md
 python3 -I scripts/crossfeed.py check 20260101-120000-ab12 -- pytest -q
 python3 -I scripts/crossfeed.py run --kind review --artifact draft-v1 --dir "$PWD" < review.md
 python3 -I scripts/crossfeed.py used 20260101-120500-cd34 partly
@@ -81,8 +81,8 @@ says the work matters, the result will be published, or the work is hard to undo
 
 | Role | Routine | Important |
 | --- | --- | --- |
-| Execute (task, tier A subagent, custom kinds) | gpt-6.2-sol, high | gpt-6.2-astra, high |
-| Judge (review, research, tier B subagent) | gpt-6.2-astra, high | gpt-6.2-astra, xhigh |
+| Execute (task, custom kinds) | gpt-6.2-sol, high | gpt-6.2-astra, high |
+| Judge (review, research, subagent) | gpt-6.2-astra, high | gpt-6.2-astra, xhigh |
 
 `CROSSFEED_EXECUTION_MODEL` replaces the Sol slug in the table.
 `CROSSFEED_JUDGMENT_MODEL` replaces the Astra slug wherever it appears.
@@ -150,6 +150,18 @@ reading at most 15 minutes old. A reported limit also stops the launch on
 a reading that fresh with a counted window. With no reading, or one dated
 more than 5 minutes ahead, `run` reports unknown quota and proceeds.
 
+If the guard refuses a review, report the work as unreviewed. The same
+instruction applies if Codex starts the review and then reports its usage limit.
+Do not perform the review yourself or count another read as the review.
+Rerun the same command after the printed retry time, or after the Codex reset
+if no time is known. For other job kinds, do the work yourself. If a running non-review job hits the limit, text output gives that instruction and JSON reports `status` as `limit` with exit 75.
+
+Both cases exit 75. In `run --json`, a guard refusal has status `not-started`
+for every kind. A review that reached the limit during execution has status
+`limit` and a job ID. In both cases `error` contains the guidance and `until`
+is the estimated retry time in epoch milliseconds, or null. Other kinds that
+reach the limit during execution omit `until`.
+
 Exit codes of `run`: 0 done, 1 failed, 2 usage error, 75 the launch guard
 stopped the job or Codex reported its limit, 124 timeout, 127 Codex not
 found, 130 for an interrupt handled during an allocated job. A timeout
@@ -171,7 +183,7 @@ valid rows under one lock and returns the counts written and skipped.
 Each `nudge` row carries its session. A `stretch` row records the reasons, counted calls since
 the prompt, rounded token count (`context`, or null when unknown) and reminder ordinal (`seq`,
 starting at 1). Older stretch rows may lack the last two fields. A `context` row records the
-delivered notice's `tier` (200000 or 300000) and rounded token count. On the next ordinary prompt
+delivered notice's `tier` (200000) and rounded token count. On the next ordinary prompt
 or session end, a message with reminders gets one `stretch-end` row with its total `calls` and
 `reminders`. Meta prompts and commands leave the message open.
 
@@ -180,13 +192,21 @@ first later `stretch-end` in that session. Treat the outcome as unknown if eithe
 the session is null, or another reminder restarts at `seq: 1` before the end row.
 A `run` job belongs to that interval when its `session` matches and its
 `started` time falls within it. Without a later end row the interval is open and the outcome unknown.
-The report counts delivered context notices and stretch reminders. End rows are excluded.
+The report counts delivered context notices and stretch reminders. Its follow-up count uses
+a fixed ten-minute interval from each stretch reminder. A reminder counts once if a fresh
+Codex job from the same session started in that interval and has a job row. The denominator
+includes every stretch reminder in the reporting period.
 
-A launch stopped by the Codex quota guard writes
-a `stop` line with its reason before a job directory is created.
+A launch stopped by the Codex quota guard writes a `stop` row before a job directory
+is created. Alongside `v`, `type` and `ts`, it records `session`, `kind`, `artifact`,
+`brief_file`, `dir`, `resume_of`, `reason`, `codex_weekly` and `until`.
+`codex_weekly` is the usage percentage of the longest counted window over six hours,
+or null. `until` uses the same units and null value as the JSON response.
 
 For fresh jobs, `report` counts the three historical cause values `limit`, `account-week` and `codex-surplus`. Other cause values remain in the job ledger. Its “jobs by model” line includes resumes
 and groups jobs without a recorded model name under “Codex default.”
+The report groups first-check results, successful read jobs' latest `used` ratings
+and stopped launches by job kind.
 
 ### Other hosts
 
@@ -202,9 +222,61 @@ printf '%s' '{"contract": 1, "host": "my-orchestrator", "provider": "claude", "m
 An invalid request gets `{"contract": 1, "error": "..."}` with exit 0 and
 writes no row. Otherwise the answer has `action` (`run`, `route` or `defer`), `provider`, `model`
 and `effort` (null means the host's default), `until` (epoch milliseconds
-for a `defer`, or null), the tier and reasons, and the readings it used.
+for a `defer`, or null), `tier` (B or C), `fitReason`, `reason` and the readings it used.
 If the command fails or times out, start as planned. The request fields
 and the rules are in [the design](design.md#other-hosts-decide).
+
+### Orca workers
+
+```text
+python3 -I scripts/crossfeed.py orca [--movable] -- <orca executable> orchestration worker-start <arguments>
+```
+
+Use the executable and start arguments from Orca's orchestration guide.
+Keep grouped starts in one shell command and prefix each start separately.
+For a supported start, the prefix calls the same admission logic as `decide`.
+
+- **Run.** Start Orca with the original arguments.
+- **Route.** Change only `--agent` and report the choice on stderr. The worker
+  uses the selected agent's default model. Supply `--movable` only when the
+  user named neither agent nor model. Without it, the planned agent can still
+  be deferred. An explicit `--model` pins the agent even with `--movable`.
+- **Defer.** No worker starts. The prefix exits 75 and writes one JSON line to
+  stdout with `crossfeed` set to `not_started`. Check both the exit code and
+  the marker. The line includes the planned `provider`, the `reason`, and
+  `until` in epoch milliseconds. `untilLocal` is the local ISO 8601 time with
+  its UTC offset. Unknown times are null. For a `--task` start, `task` and
+  `run` identify the task and its run. For an inline or file spec both are null.
+
+V1 checks starts with `--environment local` and an explicit Claude or Codex
+agent on default accounts. Omit `--worktree` or use `current` or `new-child`.
+Supply one nonblank brief from `--spec`, a regular `--spec-file`, or a resolvable
+`--task`. SSH, WSL, custom provider homes and Orca-managed accounts pass through.
+So do unsupported commands or flags, stdin specs and failed lookups. Once Orca starts,
+its exit status is the command's exit status. A missing executable gives 127
+and other execution errors give 126. See the [scope and routing rules](design.md#orca-worker-starts).
+
+#### Install the coordinator skill
+
+Run `orca-skill` from the copy of the dispatcher you want the coordinator to
+use. It prints a complete skill with the absolute dispatcher path. From the
+crossfeed checkout, install it for a Claude coordinator with:
+
+```bash
+mkdir -p ~/.claude/skills/crossfeed-orca
+python3 -I scripts/crossfeed.py orca-skill > ~/.claude/skills/crossfeed-orca/SKILL.md
+```
+
+For a Codex coordinator, use `~/.agents/skills/crossfeed-orca/` in both commands.
+Regenerate the skill after moving or updating the dispatcher.
+
+The skill tells the coordinator to report agent changes and deferred tasks.
+After a group start it reads the other receipts and checks `worker-list` for
+missing ones. On a later wake after the retry time, it repeats just the
+deferred command, with its prefix, if the task is still listed by
+`orchestration task-list --environment local --ready` without `--run`.
+For a spec-only start or an unknown retry time it waits for the user.
+It uses the plain command only if `python3` was missing or Python could not open the dispatcher file.
 
 ## Install notes
 
@@ -248,8 +320,9 @@ To remove it: `claude plugin uninstall agent-crossfeed@agent-crossfeed`.
 - Codex configuration controls permissions for every job. Crossfeed
   instructs read jobs to leave project files alone and reports any
   edits it detects.
-- crossfeed passes a brief to your Codex CLI and to nothing else. Codex then
-  handles it as your Codex configuration says.
+- For a Claude Code hand-off, crossfeed sends the brief only to your Codex CLI.
+  Codex handles it under your Codex configuration. Orca starts go through
+  Orca's own worker command.
 - What crossfeed stores stays on your machine, in `$CROSSFEED_HOME`, else
   `$CLAUDE_CONFIG_DIR/crossfeed`, else `~/.claude/crossfeed`: a ledger with
   a line for each subagent routing decision it could record outside `off`

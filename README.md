@@ -19,7 +19,7 @@ the Codex CLI while Codex has headroom.
 
 - **Routes by the brief and available Codex quota.** Eligible implementation, research and review calls go to Codex. Design and front-end judgment stay on Claude.
 - **Tracks each model's weekly limit.** When the main model runs ahead of pace or reaches its limit, Claude gets a reminder to hand off execution if Codex has room.
-- **Watches what long stretches cost.** Every main-loop request re-reads the whole context, so Claude gets a hand-off reminder during long hands-on stretches, sooner as the context grows, and a note when the context passes 200k and 300k tokens.
+- **Flags long stretches of work.** Every main-loop request re-reads the whole context. Hand-off reminders arrive sooner as the context grows. Claude also gets a notice the first time crossfeed sees the context at 200k tokens or more.
 - **Keeps you in one conversation.** A hand-off refuses the subagent call
   and gives Claude one command that runs the same brief on Codex; Claude is
   told to check what comes back.
@@ -83,18 +83,18 @@ instead:
 
 ```
 crossfeed: run this on Codex instead of a Claude subagent.
-Why: tier A (has a check command and is implementation-type work). Claude 5h 62%, on pace for 104%; Codex weekly 17%.
+Why: Claude 5h 62%, on pace for 104%; Codex weekly 17%.
 The brief you just wrote is saved. Start this as a background Bash command:
-python3 -I '.../scripts/crossfeed.py' run --tier A --kind subagent --dir '/your/repo' --write --brief-file '.../briefs/20260101-120000-ab12.md'
+python3 -I '.../scripts/crossfeed.py' run --kind subagent --dir '/your/repo' --brief-file '.../briefs/20260101-120000-ab12.md'
 Add --write if the task must change files, drop it if not. Wait for the exit notification and do not poll. Check the result before you report it.
 ```
 
 Claude is told to start the command in the background, where waiting costs
-no model turns. When it exits, Claude Code notifies Claude, which reads its
-output:
+no model turns. For a task that needs edits, Claude adds `--write`. When
+the job exits, Claude Code notifies Claude. A write job can report:
 
 ```
-[crossfeed] job 20260101-120000-ab12 done in 1m32s; tier A; kind subagent; write; codex tokens 48210
+[crossfeed] job 20260101-120000-ab12 done in 1m32s; kind subagent; write; codex tokens 48210
 [crossfeed] codex edits: calc.py, test_calc.py
 [crossfeed] workspace changes during the run: calc.py, test_calc.py
 [crossfeed] full result: .../jobs/20260101-120000-ab12/result.md
@@ -112,9 +112,20 @@ For model selection and how to request or resume an acceptance review, see the [
 
 Use `/crossfeed status` to check routing, `/crossfeed report` for the past seven days, and `/crossfeed off` to pause steering for this session. See the [commands](docs/reference.md#commands) and [configuration options](docs/reference.md#options) for details.
 
+## Orca workers
+
+An Orca coordinator can prefix a local worker start to check quota. Add `--movable` when the user leaves the choice of agent and model to the coordinator.
+
+```bash
+python3 -I scripts/crossfeed.py orca --movable -- "${ORCA_CLI_COMMAND:-orca}" orchestration worker-start \
+  --environment local --agent claude --spec 'Find the tests that cover CSV export.'
+```
+
+See the [Orca reference](docs/reference.md#orca-workers) for supported starts, deferred workers and installing the coordinator skill with `orca-skill`.
+
 ## Safety and data
 
-- crossfeed passes a brief to your Codex CLI and to nothing else, and
+- For a Claude Code hand-off, crossfeed sends the brief only to your Codex CLI.
   Codex runs it under your Codex configuration.
 - Crossfeed stores briefs, results, job state, event and error logs, quota readings, and its ledger locally. For an output schema, the job records the path to the file you supplied. The dispatcher creates private files. See [Safety and data](docs/reference.md#safety-and-data) for storage locations and ledger contents.
 - To report a vulnerability, see [SECURITY.md](SECURITY.md).
@@ -126,10 +137,8 @@ Version 0.6.0 is an early release.
 - Hand-offs aim to make lockouts rarer and later. A before and after count
   is not in yet (see [Measured so far](docs/how-it-works.md#measured-so-far)), and what the
   hand-offs themselves cost in Claude usage has not been measured.
-- The tiers are keyword heuristics informed by published benchmarks and one
-  practitioner's routing rules, not by your tasks. They will misfile some
-  briefs. `/crossfeed report` shows check results per tier so you can see
-  whether they hold for you.
+- Fit uses keywords and can misclassify a brief. `/crossfeed report` shows first-check results by job kind.
+- Orca routing covers local workers on default accounts. Other starts pass through to Orca.
 - In a very heavy window only part of the usage can move, so a lockout can
   still happen.
 - A Codex job starts with none of the conversation's context. Thin briefs

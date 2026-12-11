@@ -94,8 +94,7 @@ characters of the brief.
 | Tier | Rule | Handed to Codex |
 | --- | --- | --- |
 | C | the head contains one of the words design, architect…, ux, ui, frontend / front-end / front end, css, styling, layout, look and feel, naming, brainstorm… | never |
-| A | the brief contains a check command (`pytest`, `unittest`, `npm test`, `pnpm test`, `yarn test`, `cargo test`, `go test`, `make test`, `make check`, `tox`, `jest`, `vitest`, `mvn test`, `gradle test`, `ctest`, `rspec`, `claude plugin test`) and the head or brief contains one of implement…, refactor…, migrat…, rename, port, convert, fix… failing / broken, make … pass, reproduc…, bisect, triage, log(s), flaky, upgrade, bump | when headroom is positive |
-| B | every other eligible call: research, reading code, review, implementation without a recognised check command | when headroom is positive |
+| B | every other eligible call, including implementation, research and review | when headroom is positive |
 
 Why these tiers. Published agentic coding benchmarks, a study of agents
 whose requirements change during a run, a study of cross-model code review,
@@ -104,13 +103,11 @@ and one practitioner's published routing rules informed them (see
 models of both vendors are close on repository-level implementation tasks
 with a clear target, that Claude models tend to lead where judgment about
 design and front-end quality matters, and that an executor does worst when
-the brief is not fixed. So work with a fixed brief and a check goes in tier
-A, and design work stays. This project did not re-verify the numbers in
-those sources, and it has not measured that Codex does tier A work as well
-as Claude on any user's tasks. The rules are heuristics: outside `off` mode the
-ledger records decisions with their tier and reason, as far as the write
-succeeds, and jobs with the check results and ratings recorded for them, so
-the rules can be corrected from outcomes.
+the brief is not fixed. The fit rule keeps design judgment on Claude.
+A test command helps the caller verify a hand-off but has no bearing on fit.
+The project has no comparison of Claude and Codex on the same user's tasks.
+Outside `off` mode, the plugin tries to record each decision and its reason. The fit tier is B or C for eligible calls and null for ineligible calls.
+The report groups job outcomes such as first checks and result ratings by kind.
 
 ### 3. Pressure: how fast is Claude's window filling?
 
@@ -169,7 +166,7 @@ where `fine(x) = floor(x * 1e6 + 0.5) / 1e6`, explained below.
 
 The stop is 85 when a weekly window starts, 92.5 halfway and 100 at the
 reset, so quota that would otherwise expire unused can still be handed
-off. The headroom score falls over the final 10 to 20 percentage points before the stop. In `auto`, every eligible tier A or B call is still handed off while that score is positive. A window of 6 hours or less gives 0 at 90%
+off. The headroom score falls over the final 10 to 20 percentage points before the stop. In `auto`, every eligible tier B call is handed off while that score is positive. A window of 6 hours or less gives 0 at 90%
 used and 1 below. With several windows the smallest value counts,
 excluding any whose reset time has arrived. A fresh reported limit gives known headroom of 0. Absent a
 reported limit, an empty set of current windows gives unknown headroom.
@@ -247,7 +244,7 @@ both require the main-loop headroom and reserve checks below.
 
 ### The decision
 
-**Subagents.** In `auto`, eligible tier A and B calls go to Codex whenever
+**Subagents.** In `auto`, eligible tier B calls go to Codex whenever
 `g > 0`, including before a Claude usage reading arrives. Tier C stays on
 Claude. Mode `off` disables hand-offs.
 
@@ -292,14 +289,13 @@ accumulate while the gate is closed. An ordinary prompt resets the count.
 After an eligible main-thread tool result (including uncounted tools)
 and on an ordinary prompt, crossfeed reads the last main-thread request's
 input tokens, including cache writes and reads, from `session.usage()`.
-A missing or invalid size uses the unknown interval and leaves notice tiers
-alone. In enabled mode, observations at or above 200k and 300k queue context
-notices after existing notices. A first observation at 300k or above gives
-only the higher notice. An observation below 150k re-arms both tiers in
-any mode. Switching off discards queued notices. Reserve and Codex headroom
-do not gate these notices. For the 300k notice, a local summary supplies the
-automatic compaction threshold when available and enabled. A jump straight
-to compaction can occur between observations.
+A missing or invalid size uses the unknown interval and leaves the context
+notice state alone. In enabled mode, the first observation at or above
+200k tokens queues a notice after existing notices. It suggests saving the
+current item's state and asking the user to `/clear` when the item finishes.
+An observation below 150k re-arms the notice in any mode. Switching off
+discards queued notices. Reserve and Codex headroom do not gate this notice.
+Crossfeed queues the 200k notice when it observes that size on an ordinary prompt or eligible tool result. Context can compact between observations, before the notice appears.
 
 At 90% of the 5-hour window, reserve takes precedence at delivery. Claude
 gets the reserve notice once per window and is asked to finish the current
@@ -318,9 +314,10 @@ session id. Readings and the pressure state are kept.
 
 1. The plugin saves the subagent's brief to a file through the dispatcher
    (`crossfeed.py stash`).
-2. It refuses the subagent call. The refusal text holds the tier, the
-   reason for the hand-off and one command to run. The explanation uses the
-   Claude and Codex readings available at the time of the decision.
+2. It refuses the subagent call and gives Claude one command to run.
+   The `Why` line shows only the available readings, for example
+   `Why: Claude 5h 62%, on pace for 104%; Codex weekly 17%.`
+   The command starts with `python3 -I '.../scripts/crossfeed.py' run --kind subagent`.
 3. The main agent starts that command as a background shell command and is
    notified when it exits. Waiting costs no model turns.
 4. The dispatcher runs `codex exec` on the brief and prints the result,
@@ -377,7 +374,7 @@ plugin.
   lines with the conclusion, evidence and what is not done. A `--json`
   run requests the answer format specified by the brief.
 - **Model and effort.** Routine execution uses `gpt-6.2-sol` at high effort.
-  Reviews, research and tier B subagents judge and use `gpt-6.2-astra`.
+  Reviews, research and subagent hand-offs use the judgment model, `gpt-6.2-astra` by default.
   `--stakes important` selects Astra for execution too and raises judgment
   effort to xhigh. `CROSSFEED_EXECUTION_MODEL` and `CROSSFEED_JUDGMENT_MODEL`
   replace the Sol and Astra slugs respectively. Fresh jobs pass the selected
@@ -420,14 +417,21 @@ plugin.
   Job rows record `write` and a legacy `sandbox` label for the role so
   0.5.0 readers can count and resume jobs.
   A preflight refusal has status `not-started` with an `error` reason,
-  null `id` and `result_path`, and an empty `result`.
-- **Failures are told apart.** Codex's own usage-limit message gives exit
-  code 75 and a line telling the model to do the work itself; hand-offs stop
-  once a later quota reading reports the limit. Any other failure of a Codex
-  that started gives exit code 1 with the last log lines. Nothing is retried
-  automatically. An exit
-  code of 0 without a result is a failure. An error event during a run that
-  still finished with a result is not.
+  null `id` and `result_path`, and an empty `result`. A guard refusal also
+  includes `until` in epoch milliseconds, or null if the retry time is unknown.
+  A review that starts and hits Codex's usage limit has status `limit`, a
+  job ID, review guidance in `error`, and the same `until` field.
+- **Reviews at the Codex stop.** Both a guard refusal and Codex's own usage
+  limit give exit 75. For a review, the caller must report the work as
+  unreviewed. It must neither review the work itself nor substitute another
+  read. The dispatcher tells it to rerun the command later. It prints the
+  retry time in UTC and local time when known. After an in-flight review
+  hits the limit, it reads quota again to estimate that time using the
+  same guard as `decide`. For other job kinds, do the work yourself. If a running non-review job hits the limit, text output gives that instruction and JSON reports `status` as `limit` with exit 75.
+- **Other failures.** If Codex starts and the job ends with status `failed`,
+  the dispatcher exits 1 and prints the last log lines in text mode.
+  Retries are manual. Exit 0 from Codex requires a result for the job to
+  succeed. A job can finish successfully after a recoverable error event.
 - **Change reports.** For a write job in a Git repository the dispatcher
   snapshots modified and untracked files before and after the run, using
   content digests and executable bits. Paths it identifies as symbolic
@@ -458,10 +462,11 @@ plugin.
   write job. The role also determines which jobs count toward result use.
   Jobs record stakes, model, effort and the sources of both selections.
   A legacy resume without a recorded model omits the model flag.
-  A `stop` line records the session, kind, tier, prior job on a resume,
-  reason and longest counted weekly window's use when available. The
+  A guard refusal writes a `stop` row with `session`, `kind`, `artifact`,
+  `brief_file`, `dir`, `resume_of`, `reason`, `codex_weekly` and `until`.
+  A review that reaches the limit after launch gets a job row with status `limit`. The
   plugin records each stretch reminder's session, reasons, calls, context size and
-  sequence, and each context notice's session, tier and context size. At the
+  sequence, and each context notice's session, threshold and context size. At the
   next ordinary prompt or session end, a message with reminders gets a
   `stretch-end` row with its final call and reminder counts.
   The same command accepts routing decisions, agent starts and breaker outcomes.
@@ -533,7 +538,7 @@ invalid field gives an error answer, probes nothing and writes no row.
 | `background` | bool, true | a worker, not the user's foreground session |
 | `description` | string, "" | short title, used for the tier |
 | `brief` | non-empty string, required | the task text, used for the tier |
-| `kind` | `task`, `review`, `research` or null | for the Codex model table (see **Model and effort** above); with null, tier A is execution and tiers B and C are judgment |
+| `kind` | `task`, `review`, `research` or null | selects the Codex model and effort (see **Model and effort** above). Null uses the subagent judgment defaults. |
 | `stakes` | `routine` or `important`, routine | for the Codex model table |
 | `codexStopPercent`, `shedPercent` | number in (0, 100], 85 | as the plugin options |
 
@@ -579,7 +584,7 @@ probe that failed is unavailable.
   separately, so a reading more than 15 minutes old can stop a start while
   `g` is unknown.
 
-For a planned Claude start: if the host allows a move, the tier is A or B,
+For a planned Claude start: if the host allows a move, the tier is B,
 the Codex table gives a model, and either `g > 0` or a Claude block stops
 the start while Codex is not stopped, `route` to Codex with the table's
 model and effort; else `defer` on a Claude block; else `run`. For a
@@ -611,7 +616,8 @@ models)` (the 7-day window) for this command. The cache entry keeps the
 adds an `admission` part with the two windows. That part is kept 5 minutes
 when read and 1 minute when the probe failed or its text had no known
 line. `decide` treats an entry without `admission` as a miss and probes
-again. A reading that cannot be had never blocks or moves a start.
+again. An unavailable reading cannot establish a block on that provider.
+A known block on the planned provider can still trigger a move to the other one.
 
 Each answer to a valid request appends one `admission` row: `host`,
 `session`, the `planned` provider, `movable`, `background`, `action`,
@@ -621,7 +627,7 @@ answer unchanged.
 
 ### One rule set in two runtimes
 
-The rules `decide` shares with the plugin (tier and reason, the stop line,
+The rules `decide` shares with the plugin (fit classification and reason, the stop line,
 headroom, the 5-hour shed and expiry, family state, family lookup and the
 two default percentages) exist in `hooks/policy.ts` and in the dispatcher.
 `tests/conformance/policy-v1.json` holds cases for each, with expected
@@ -631,6 +637,52 @@ functions. The Python suite checks the dispatcher against the file, and
 when the committed file differs. The Python regexes follow JavaScript's:
 ASCII `\b`, `\w` and case folding, `.` not matching `\r`, U+2028 or U+2029,
 and lengths counted in UTF-16 code units.
+
+### Orca worker starts
+
+The prefix makes the decision before Orca creates a worker. At that point
+it has both the task text and the argument that selects the agent. Orca
+plugin hooks have a two-second limit per plugin. A cold quota probe can
+outlast it. The launch hook lacks the task text, and the prompt hook runs
+after the worker terminal exists.
+
+V1 calls `decide`'s admission logic only when it can match the proposed
+worker to the accounts it can read and obtain the full brief:
+
+- The command must be `orchestration worker-start` with explicit
+  `--environment local` and `--agent claude` or `--agent codex`.
+  The worktree may be omitted, `current` or `new-child`.
+- The parser accepts the switches `--full`, `--json` and `--keep-open`.
+  The supported value flags are listed in `ORCA_VALUES` in
+  [the dispatcher](../scripts/crossfeed.py). Unfamiliar flags, missing values and switches written with `=value` pass through. Orca validates values such as `--timeout-ms` only when the start reaches it. This also leaves explicit run, terminal and retry
+  selection to Orca, including `--run`, `--terminal` and `--retry-of`.
+- SSH and WSL environments pass through. So do starts with a nonblank
+  `CODEX_HOME` or `CLAUDE_CONFIG_DIR`. Both providers must have empty
+  account lists in the result of `orca account list --json`.
+- Supply exactly one brief source. The prefix reads `--spec` directly.
+  For `--spec-file` it reads a regular file as UTF-8 or BOM-marked UTF-16.
+  Relative paths use `ORCA_CLI_CWD` when set, otherwise the current
+  directory. A file argument of `-` passes through with stdin untouched.
+- For `--task` the prefix asks Orca for `orchestration task-list --environment local --full --json`,
+  forwarding `--from` when present. It needs a run ID and exactly one
+  matching task with a complete spec. Blank briefs and failed lookups pass through.
+- The coordinator sets `--movable` only if the user left both agent and
+  model open. A start naming a model can still be deferred, but cannot
+  switch agents. An effort without a model passes through.
+
+The request uses host `orca`, the terminal handle from `ORCA_TERMINAL_HANDLE`
+as the session when available, and `--task-title` as the description when given.
+It marks the worker as background, uses routine stakes and leaves the kind
+and fallback Claude model null. Valid requests use the usual admission ledger.
+
+A run keeps the original command. A route replaces all occurrences of
+`--agent` with one selection and leaves every other argument in order.
+The prefix ignores model and effort suggestions so Orca can apply the new
+agent's defaults. If it cannot report the change on stderr, it uses the
+original command. A defer returns a receipt and exit 75 before launch.
+Lookup or decision errors pass through to Orca. The prefix executes the
+selected start once. The [reference](reference.md#orca-workers) describes
+the receipt and how a coordinator handles grouped starts and retries.
 
 ## Architecture
 
@@ -665,28 +717,33 @@ the original event continue.
   reset. This is the time the window stayed closed, an upper bound on time
   lost;
 - **jobs** by outcome, Codex tokens, and median job time;
-- **checks**: for each tier, how many jobs' first recorded check passed, and
-  how many jobs have no check;
+- **first-delivery checks** gives first recorded checks passed out of jobs
+  checked for each kind. The unchecked count is a total across kinds.
 - **subagent calls**: how many were not eligible, how many were handed to
   Codex and of those how many are linked by their saved brief to a job that
   has ended, and how many stayed on Claude (eligible calls it did not hand
   off, including any that another hook refused afterwards);
 - **agent starts** by origin and outcome, and **breaker stops**. These counts are unavailable until background events have been recorded.
-- **read job results used**: how many successful read jobs the model
-  rated as used, partly used or not used, and how many it did not rate;
+- **read job results used** groups successful read jobs by kind and shows
+  their latest rating (`yes`, `partly` or `no`) or counts them as unrated.
 - **jobs handed off by cause** counts fresh jobs labeled `limit`, `account-week` or `codex-surplus`. Other cause values remain in the ledger.
 - **jobs by model** counts all recorded jobs, including resumes. A missing
   model name counts under `Codex default`.
-- **launches stopped at the Codex stop** counts guard refusals. These
-  launches have no job record.
+- **launches stopped at the Codex stop** counts pre-launch guard refusals
+  by kind. These launches have no job record.
 - **nudges** counts historical balance notices, stretch reminders and context notices.
+- **stretch reminders followed by a fresh Codex job from the same session within 10 minutes**
+  shows how many delivered stretch reminders had a matching job, out of all
+  stretch reminders in the period. It compares the reminder time to the job's
+  start time. A job appears only after its end row is written. Resumes do not count.
 - **admissions** counts `decide` answers by host and action, when there are any.
 
-Compare a week with crossfeed against a week without. Time locked out
-should fall; most checked jobs should pass their first check in each tier;
-Codex weekly use should stay below the stop calculated at the time of each reading. If one tier's pass
-rate is clearly lower than the other's, its rules are wrong for your work:
-change the options or open an issue with the numbers.
+Compare weeks with similar work before and after enabling crossfeed. Compare
+the lockout count and time to reset. For each kind, look at the number
+checked alongside the first-check pass rate and the number of read results
+used. Compare Codex weekly usage with the stop at the time of each reading.
+The ten-minute count measures the timing of hand-offs. A job can follow a
+reminder even if the coordinator was already planning to launch it.
 
 ## Limits
 
@@ -702,6 +759,14 @@ change the options or open an issue with the numbers.
 - In a very heavy window, demand can be several times the window's capacity
   and only part of it can move.
 - The fit rules are keyword heuristics. They will misfile some briefs.
+- Orca decisions use local default-account readings. Without an explicit
+  Claude model, the prefix cannot see a family limit on the default model.
+  A blocked Claude worker may route to Codex with unknown Codex headroom.
+  Orca can still fail to start that worker.
+- Parallel Orca starts can all route on the same quota reading. An admission
+  row records a decision. It does not measure worker usage.
+- The Orca skill stores the dispatcher's absolute path. Regenerate it after
+  an update so the coordinator uses the current copy.
 - The controller's constants were derived by calculation, not tuned on
   measurements. Apart from the options listed in the README they are fixed
   in code.
@@ -709,7 +774,7 @@ change the options or open an issue with the numbers.
   poor result.
 - Claude's reading comes from its last API response and Codex's from its
   app server, with a session-log fallback. Unknown Codex headroom blocks
-  hand-offs to Codex. Standalone `run` proceeds on unknown quota.
+  the Claude Code plugin's hand-offs. Standalone `run` proceeds on unknown quota.
 - The breaker acts on this conversation's registered tasks. Claude Code
   exposes no admission event for some forked skills. Usage reports can
   lag behind requests already in flight.
