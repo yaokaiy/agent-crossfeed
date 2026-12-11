@@ -2,6 +2,7 @@
 """Standalone crossfeed dispatcher (Python 3.9+, standard library only)."""
 
 import argparse
+from bisect import bisect_left
 import contextlib
 import datetime
 import fcntl
@@ -942,7 +943,21 @@ def _print_changes(changes, unavailable_reason, show, write):
         show("[crossfeed] warning: HEAD moved during the run")
 
 
-def _print_job(record, job_dir, capped, errors, timeout_minutes, change_list, unavailable_reason, error_events, output):
+def _deferred_review(until):
+    when = "after the Codex reset"
+    if until is not None:
+        try:
+            utc = datetime.datetime.fromtimestamp(until / 1000, datetime.timezone.utc)
+            when = "after {} ({} local)".format(utc.strftime("%Y-%m-%d %H:%M UTC"),
+                                                utc.astimezone().strftime("%Y-%m-%d %H:%M %Z"))
+        except (ValueError, OSError, OverflowError):
+            pass
+    return ("This review did not run. Do not review the work yourself or count another read as this review. "
+            "Report it as not reviewed and rerun the same command {}. Do not wait or poll for that time.".format(when))
+
+
+def _print_job(record, job_dir, capped, errors, timeout_minutes, change_list, unavailable_reason, error_events,
+               output, review_guidance=None):
     show = partial(print, file=output)
     if record["status"] == "done":
         text, truncated = capped
@@ -952,8 +967,8 @@ def _print_job(record, job_dir, capped, errors, timeout_minutes, change_list, un
             show("[crossfeed] result truncated: full text in {}".format(job_dir / "result.md"))
     minutes, seconds = divmod(int(record["wall_s"]), 60)
     write = _job_writes(record)
-    show("[crossfeed] job {} {} in {}m{:02d}s; tier {}; kind {}; {}; codex tokens {}".format(
-        record["id"], record["status"], minutes, seconds, record["tier"], record["kind"],
+    show("[crossfeed] job {} {} in {}m{:02d}s; kind {}; {}; codex tokens {}".format(
+        record["id"], record["status"], minutes, seconds, record["kind"],
         "write" if write else "read", record["tokens"]["input"] + record["tokens"]["output"]))
     if record["artifact"] is not None:
         show("[crossfeed] artifact {} round {}".format(record["artifact"], record["round"]))
@@ -977,7 +992,8 @@ def _print_job(record, job_dir, capped, errors, timeout_minutes, change_list, un
         for line in errors[-20:]:
             show(line)
     elif record["status"] == "limit":
-        show("[crossfeed] Codex reported its usage limit. Do not retry on Codex; do this work on Claude.")
+        advice = review_guidance or "Do not retry on Codex; do this work on Claude."
+        show("[crossfeed] Codex reported its usage limit. " + advice)
     elif record["status"] == "interrupted":
         show("[crossfeed] interrupted; Codex was stopped.")
     else:
@@ -1067,8 +1083,7 @@ def changes(before: dict, after: dict) -> dict:
 
 
 def _fresh_model(args):
-    # `run` accepts tiers A and B; tier C (design judgment) reaches here only from `decide`.
-    judge = args.kind in ("review", "research") or (args.kind == "subagent" and args.tier in ("B", "C"))
+    judge = args.kind in ("review", "research", "subagent")
     premium = judge or args.stakes == "important"
     variable = "CROSSFEED_JUDGMENT_MODEL" if premium else "CROSSFEED_EXECUTION_MODEL"
     explicit = args.model is not None
@@ -1265,7 +1280,7 @@ def _finish_job(job_dir, record):
         _write_ledger(ledger, record)
 
 
-def _print_run_json(status, exit_code, job_dir=None, result="", change_list=None, error=None):
+def _print_run_json(status, exit_code, job_dir=None, result="", change_list=None, error=None, until=None):
     response = {
         "id": job_dir.name if job_dir is not None else None,
         "status": status, "exit": exit_code,
@@ -1274,6 +1289,8 @@ def _print_run_json(status, exit_code, job_dir=None, result="", change_list=None
     }
     if change_list is not None:
         response.update(change_list)
+    if exit_code == 75 and error is not None:
+        response["until"] = until
     if error is not None:
         response["error"] = error
     print(json.dumps(response))
@@ -1293,7 +1310,7 @@ def _run_allocated_job(args, job_dir, now, brief, role, resume_thread, interrupt
         "type": "job", "id": job_dir.name, "session": args.session or None, "kind": args.kind,
         "brief_file": args.brief_file, "artifact": args.artifact, "round": None,
         "role_file": args.role_file, "output_schema": args.output_schema,
-        "tier": args.tier, "dir": args.dir, "write": args.write,
+        "dir": args.dir, "write": args.write,
         "sandbox": "workspace-write" if args.write else "read-only",
         "worktree": args.worktree, "effort": args.effort, "model": args.model,
         "stakes": args.stakes, "effort_source": args.effort_source, "owner_ok": args.owner_ok,
@@ -1374,12 +1391,18 @@ def _run_allocated_job(args, job_dir, now, brief, role, resume_thread, interrupt
     if text and not text.endswith("\n") and len(text.encode("utf-8")) == 8192:
         capped = cap_text(result, max_bytes=8191)
     change_list["codex_edited"] = record["codex_edited"]
+    until = None
+    review_guidance = None
+    if record["status"] == "limit" and args.kind == "review":
+        until = _review_limit_retry(args.codex_stop)
+        review_guidance = _deferred_review(until)
     if args.json:
         refused = not launch["started"] and record["status"] != "interrupted"
         status = "not-started" if refused else record["status"]
         return _print_run_json(status, record["exit"], job_dir, capped[0], change_list,
-                               error="\n".join(errors) if refused and errors else None)
-    _print_job(record, job_dir, capped, errors, args.timeout, change_list, unavailable_reason, error_events, sys.stdout)
+                               error="\n".join(errors) if refused and errors else review_guidance, until=until)
+    _print_job(record, job_dir, capped, errors, args.timeout, change_list, unavailable_reason, error_events,
+               sys.stdout, review_guidance)
     return record["exit"]
 
 
@@ -1401,15 +1424,7 @@ def _fit(description, prompt):
     if re.search(r"\b(design|architect\w*|ux|ui|front[- ]?end|css|styling|layout|look and feel|"
                  r"naming|brainstorm\w*)\b", head, flags):
         return {"tier": "C", "reason": "design or front-end judgment"}
-    if not re.search(r"\b(pytest|unittest|npm (run )?test|pnpm (run )?test|yarn test|cargo test|go test|"
-                     r"make (test|check)|tox|jest|vitest|mvn test|gradle test|ctest|rspec|claude plugin test)\b",
-                     prompt, flags):
-        return {"tier": "B", "reason": "no check command"}
-    if re.search(r"\b(implement\w*|refactor\w*|migrat\w+|rename|port|convert|fix\w* (the )?(failing|broken)|"
-                 r"make ([^\r\n\u2028\u2029]{0,40} )?pass|reproduc\w+|bisect|triage|logs?|flaky|upgrade|bump)\b",
-                 head + prompt, flags):
-        return {"tier": "A", "reason": "has a check command and is implementation-type work"}
-    return {"tier": "B", "reason": "not implementation-type work"}
+    return {"tier": "B", "reason": "not design or front-end work"}
 
 
 def _stop_line(minutes, left_ms, stop):
@@ -1550,17 +1565,37 @@ def _quota_stop(quota, stop, now):
     return {"unknown": False, "reason": reason, "retry": retry, "weekly": _weekly_percent(windows)}
 
 
+def _launch_guard(quota, stop, now):
+    guard = _quota_stop(quota, stop, now)
+    # Hold the reading's age fixed. Rising stops and window resets can both reopen the guard.
+    until = _first_pass(lambda t: _quota_stop(quota, stop, t / 1000)["reason"] is None,
+                        int(now * 1000), _milliseconds(guard["retry"]))
+    return guard, until
+
+
+def _review_limit_retry(stop):
+    try:
+        quota = read_quota()
+    except Exception:
+        # A failed follow-up read must preserve the job's limit outcome and exit 75.
+        return None
+    guard, until = _launch_guard(quota, stop, time.time())
+    return until if guard["reason"] is not None else None
+
+
 def _launch_stopped(args, quota, now):
-    guard = _quota_stop(quota, args.codex_stop, now)
+    guard, until = _launch_guard(quota, args.codex_stop, now)
     if guard["unknown"] and not args.json:
         print("crossfeed: Codex quota is unknown; proceeding.", file=sys.stderr)
     reason = guard["reason"]
     if reason is None:
         return None
-    append_ledger({"type": "stop", "session": args.session or None, "kind": args.kind, "tier": args.tier,
+    append_ledger({"type": "stop", "session": args.session or None, "kind": args.kind,
+                   "artifact": args.artifact, "brief_file": args.brief_file, "dir": args.dir, "until": until,
                    "resume_of": args.resume, "reason": reason,
                    "codex_weekly": guard["weekly"]})
-    return "not started: {}. Do this work yourself.".format(reason)
+    advice = _deferred_review(until) if args.kind == "review" else "Do this work yourself."
+    return "not started: {}. {}".format(reason, advice), until
 
 
 def _review_at_limit(records, artifact, root, now):
@@ -1610,9 +1645,9 @@ def _allocate_run(args, now):
 
 
 def _run(args) -> int:
-    def not_started(code, reason):
+    def not_started(code, reason, until=None):
         if args.json:
-            return _print_run_json("not-started", code, error=reason)
+            return _print_run_json("not-started", code, error=reason, until=until)
         print("crossfeed: {}".format(reason), file=sys.stderr)
         return code
 
@@ -1642,7 +1677,7 @@ def _run(args) -> int:
         now = datetime.datetime.now(datetime.timezone.utc)
         refusal = _launch_stopped(args, quota, now.timestamp())
         if refusal is not None:
-            return not_started(75, refusal)
+            return not_started(75, *refusal)
         with _job_interrupts() as interrupted:
             job_dir = _allocate_run(args, now)
             return _run_allocated_job(args, job_dir, now, brief, role, resume_thread, interrupted, launch)
@@ -1728,7 +1763,7 @@ def _milliseconds(seconds):
 
 def _codex_admission(quota, stop, probe_time):
     now = int(probe_time * 1000)
-    guard = _quota_stop(quota, stop, probe_time)
+    guard, retry = _launch_guard(quota, stop, probe_time)
     reading = None
     problem = quota["error"] or quota["app_server_error"]
     # As the plugin's adapter: the guard's unknown reading is no reading, and one dated ahead counts as now.
@@ -1742,11 +1777,6 @@ def _codex_admission(quota, stop, probe_time):
     g = _known_headroom(reading, stop, now)
     stopped = guard["reason"] is not None
 
-    # The first minute the guard passes on this reading if use does not grow; it holds the reading's age.
-    def runs(t):
-        return _quota_stop(quota, stop, t / 1000)["reason"] is None
-
-    retry = _first_pass(runs, now, _milliseconds(guard["retry"])) if stopped else None
     return {"status": "read" if reading else "unavailable", "g": g,
             "stopped": stopped, "stopReason": guard["reason"],
             "weeklyPercent": _weekly_percent(quota["windows"]) if reading else None,
@@ -1783,9 +1813,9 @@ def _claude_admission(envelope, model, background, shed, now):
     return {"fiveHour": five, "sevenDay": seven, "modelBucket": view}, blocks
 
 
-def _admission_model(request, tier, model=None, effort=None):
+def _admission_model(request, model=None, effort=None):
     args = argparse.Namespace(kind=request["kind"] or "subagent", stakes=request["stakes"],
-                              tier=tier, model=model, effort=effort)
+                              model=model, effort=effort)
     _fresh_model(args)
     return args.model, args.effort
 
@@ -1814,7 +1844,7 @@ def _admit(request):
         eager = movable and _hand_off(tier, codex["g"], "auto")
         if eager or (movable and tier != "C" and blocks and not codex["stopped"]):
             try:
-                model, effort = _admission_model(request, tier)
+                model, effort = _admission_model(request)
             except ValueError as error:
                 reason = ". ".join(part for part in (reason, str(error)) if part)
             else:
@@ -1832,7 +1862,7 @@ def _admit(request):
             return answer
     else:
         try:
-            answer["model"], answer["effort"] = _admission_model(request, tier, model, effort)
+            answer["model"], answer["effort"] = _admission_model(request, model, effort)
         except ValueError as error:
             answer["reason"] = str(error)
         return answer
@@ -1840,7 +1870,7 @@ def _admit(request):
     retries = []
     if planned == "claude" or movable:
         retries.append(_retry_time(list(blocks.values())))
-    if planned == "codex" or (movable and tier in ("A", "B")):
+    if planned == "codex" or (movable and tier == "B"):
         retries.append(codex_retry)
     answer.update(action="defer", reason=reason, until=min((t for t in retries if t is not None), default=None))
     return answer
@@ -2116,7 +2146,7 @@ def _nudge_record(data):
         if kind == "stretch-end":
             return dict(row, calls=_nudge_int(data, "calls", 0), reminders=_nudge_int(data, "reminders", 1))
         tier = _nudge_int(data, "tier", 0)
-        if tier not in (200000, 300000):
+        if tier != 200000:
             raise ValueError("invalid context tier")
         return dict(row, tier=tier, context=_nudge_int(data, "context", 0))
     if kind not in ("balance-on", "balance-off", "stretch"):
@@ -2479,6 +2509,14 @@ def _fold_decision(counts, record, briefs):
         counts["stayed"] += 1
 
 
+JOB_KINDS = ("task", "subagent", "research", "review")
+
+
+def _job_kind(record):
+    kind = record.get("kind")
+    return kind if isinstance(kind, str) and kind else "unknown"
+
+
 def _fold_job(summary, record, checks, walls):
     summary["jobs"] += 1
     if record.get("resume_of") is None:
@@ -2495,12 +2533,10 @@ def _fold_job(summary, record, checks, walls):
     verdict = checks.get(record["id"])
     if verdict is None:
         summary["unchecked"] += 1
-    tier = record.get("tier")
-    if tier in ("A", "B"):
-        counts = summary["by_tier"][tier]
-        counts["jobs"] += 1
-        counts["checked"] += int(verdict is not None)
-        counts["passed"] += int(verdict == "pass")
+    counts = summary["by_kind"].setdefault(_job_kind(record), {"jobs": 0, "checked": 0, "passed": 0})
+    counts["jobs"] += 1
+    counts["checked"] += int(verdict is not None)
+    counts["passed"] += int(verdict == "pass")
     tokens = record.get("tokens")
     if isinstance(tokens, dict):
         for name in ("input", "output"):
@@ -2532,18 +2568,19 @@ def fold(records: list, since: datetime.datetime) -> dict:
     summary = {
         "lockouts": 0, "locked_s": 0, "unknown_resets": 0, "jobs": 0,
         "by_status": {"done": 0, "failed": 0, "limit": 0, "timeout": 0, "interrupted": 0},
-        "by_tier": {"A": {"jobs": 0, "checked": 0, "passed": 0},
-                    "B": {"jobs": 0, "checked": 0, "passed": 0}},
+        "by_kind": {kind: {"jobs": 0, "checked": 0, "passed": 0} for kind in JOB_KINDS},
         "tokens": 0, "median_wall_s": None, "unchecked": 0,
         "limit_jobs": 0, "account_week_jobs": 0, "codex_surplus_jobs": 0,
-        "by_model": {}, "stops": 0, "nudges": dict.fromkeys(COUNTED_NUDGES, 0),
+        "by_model": {}, "stops": dict.fromkeys(JOB_KINDS, 0), "stretch_followed": 0, "nudges": dict.fromkeys(COUNTED_NUDGES, 0),
         "spawns": None, "breaker": None, "admissions": {},
         "decisions": {"total": 0, "ineligible": 0, "handed_off": 0, "run": 0, "stayed": 0},
-        "used": {"yes": 0, "partly": 0, "no": 0, "unrated": 0},
+        "used": {kind: dict.fromkeys((*USE_VERDICTS, "unrated"), 0) for kind in JOB_KINDS},
     }
     checks = _first_checks(records)
     briefs, uses = _report_links(records)
     walls = []
+    reminders = []
+    starts = {}
     for record in records:
         if not isinstance(record, dict):
             continue
@@ -2581,14 +2618,29 @@ def fold(records: list, since: datetime.datetime) -> dict:
             action = record["action"]
             counts[action] = counts.get(action, 0) + 1
         elif record.get("type") == "stop":
-            summary["stops"] += 1
+            job_kind = _job_kind(record)
+            summary["stops"][job_kind] = summary["stops"].get(job_kind, 0) + 1
         elif record.get("type") == "nudge" and record.get("kind") in COUNTED_NUDGES:
             summary["nudges"][record["kind"]] += 1
+            if record["kind"] == "stretch" and _record_text(record.get("session")):
+                reminders.append((record["session"], timestamp))
         elif (record.get("type") == "job" and isinstance(record.get("id"), str)
               and record.get("status") in ("done", "failed", "limit", "timeout", "interrupted")):
             _fold_job(summary, record, checks, walls)
+            if record.get("resume_of") is None and _record_text(record.get("session")):
+                started = _parse_timestamp(record.get("started"))
+                if started is not None:
+                    starts.setdefault(record["session"], []).append(started)
             if record["status"] == "done" and not _job_writes(record):
-                summary["used"][uses.get(record["id"], "unrated")] += 1
+                ratings = summary["used"].setdefault(_job_kind(record), dict.fromkeys((*USE_VERDICTS, "unrated"), 0))
+                ratings[uses.get(record["id"], "unrated")] += 1
+    for times in starts.values():
+        times.sort()
+    for session, reminder in reminders:
+        times = starts.get(session, ())
+        index = bisect_left(times, reminder)
+        if index < len(times) and (times[index] - reminder).total_seconds() <= 600:
+            summary["stretch_followed"] += 1
     if walls:
         summary["median_wall_s"] = float(statistics.median(walls))
     return summary
@@ -2604,7 +2656,11 @@ def _report_text(summary, days):
         median_text = "{}m{:02d}s".format(wall_minutes, seconds)
     statuses = summary["by_status"]
     models = ", ".join("{} {}".format(model, count) for model, count in sorted(summary["by_model"].items()))
-    tier_a, tier_b = summary["by_tier"]["A"], summary["by_tier"]["B"]
+    checks = ", ".join("{} {}/{}".format(kind, counts["passed"], counts["checked"])
+                       for kind, counts in summary["by_kind"].items())
+    ratings = "; ".join("{} (yes {yes}, partly {partly}, no {no}, not rated {unrated})".format(kind, **counts)
+                        for kind, counts in summary["used"].items())
+    stops = ", ".join("{} {}".format(kind, count) for kind, count in summary["stops"].items())
     spawns, breaker = summary["spawns"], summary["breaker"]
     if spawns is None:
         background = ["agent starts: unavailable", "breaker stops: unavailable"]
@@ -2635,11 +2691,12 @@ def _report_text(summary, days):
             summary["jobs"], statuses["done"], statuses["failed"], statuses["limit"], statuses["timeout"],
             statuses["interrupted"], summary["tokens"], median_text),
         "jobs by model: " + (models or "none"),
-        "launches stopped at the Codex stop: {}".format(summary["stops"]),
+        "launches stopped at the Codex stop: " + stops,
         "nudges: balance on {balance-on}, balance off {balance-off}, stretch {stretch}, context {context}".format(**summary["nudges"]),
-        "first-delivery checks: A {}/{}, B {}/{}; unchecked: {}".format(
-            tier_a["passed"], tier_a["checked"], tier_b["passed"], tier_b["checked"], summary["unchecked"]),
-        "read job results used: yes {yes}, partly {partly}, no {no}; not rated: {unrated}".format(**summary["used"]),
+        "stretch reminders followed by a fresh Codex job from the same session within 10 minutes: {} of {}".format(
+            summary["stretch_followed"], summary["nudges"]["stretch"]),
+        "first-delivery checks: {}; unchecked: {}".format(checks, summary["unchecked"]),
+        "read job results used: " + ratings,
     ])
 
 
@@ -2699,7 +2756,6 @@ def main(argv) -> int:
     report.set_defaults(handler=_report)
     run = subcommands.add_parser("run")
     run.add_argument("--kind", default="task")
-    run.add_argument("--tier", choices=("A", "B"), default="B")
     run.add_argument("--dir", default=os.getcwd())
     run.add_argument("--write", action="store_true")
     run.add_argument("--worktree", action="store_true")

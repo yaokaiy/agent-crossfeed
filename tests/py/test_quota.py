@@ -54,18 +54,130 @@ class QuotaTests(CrossfeedCase):
         return run_crossfeed(["run", "--dir", str(self.root), *args], stdin=b"Brief\n", cwd=self.root,
                              env=dict(self.env, FAKE_CODEX_RATE_LIMITS=json.dumps(limits), **env))
 
+    def run_usage_limited_job(self, kind, after, *flags):
+        cf = load_crossfeed()
+        read_quota = cf.read_quota
+        brief = self.root / "brief.md"
+        brief.write_text("Check the parser.")
+
+        def read_again():
+            if probe.call_count == 1:
+                return read_quota()
+            if isinstance(after, Exception):
+                raise after
+            with patch.dict(os.environ, FAKE_CODEX_RATE_LIMITS=json.dumps(after)):
+                return read_quota()
+
+        output = io.StringIO()
+        with patch.object(cf, "read_quota", side_effect=read_again) as probe, \
+                patch.dict(os.environ, FAKE_CODEX="limit"), contextlib.redirect_stdout(output):
+            code = cf.main(["run", "--dir", str(self.root), "--brief-file", str(brief), "--kind", kind, *flags])
+        self.assertEqual(code, 75)
+        return output.getvalue(), probe.call_count
+
+    def test_review_limit_text_uses_second_quota_reading(self):
+        reset = int(time.time()) + 3600
+        limits = {"primary": {"window_minutes": 300, "used_percent": 90, "resets_at": reset}}
+        text, probes = self.run_usage_limited_job("review", limits)
+        utc = datetime.datetime.fromtimestamp(reset, datetime.timezone.utc)
+        self.assertIn("rerun the same command after " + utc.strftime("%Y-%m-%d %H:%M UTC"), text)
+        self.assertIn(utc.astimezone().strftime("%Y-%m-%d %H:%M %Z"), text)
+        self.assertEqual(probes, 2)
+        for kind in ("task", "subagent", "research"):
+            text, probes = self.run_usage_limited_job(kind, limits)
+            self.assertIn("Do not retry on Codex; do this work on Claude.", text)
+            self.assertEqual(probes, 1)
+
+    def test_review_limit_json_carries_guidance_and_guard_retry(self):
+        now = int(time.time())
+        # The configured 80% rising stop will pass in two minutes, ahead of the weekly reset.
+        limits = {"secondary": {"window_minutes": 10080, "used_percent": 80.003,
+                                "resets_at": now + 7 * 86400}}
+        for after in (limits, LOG_LIMITS, OSError("quota unavailable")):
+            with self.subTest(after=after):
+                text, probes = self.run_usage_limited_job("review", after, "--json", "--codex-stop", "80")
+                data = json.loads(text)
+                self.assertEqual((data["status"], data["exit"]), ("limit", 75))
+                self.assertIn("This review did not run.", data["error"])
+                self.assertIn("Report it as not reviewed", data["error"])
+                self.assertIn("Do not wait or poll", data["error"])
+                if after is limits:
+                    self.assertGreaterEqual(data["until"], (now + 120) * 1000)
+                    self.assertLessEqual(data["until"], (time.time() + 120) * 1000)
+                    utc = datetime.datetime.fromtimestamp(data["until"] / 1000, datetime.timezone.utc)
+                    self.assertIn(utc.strftime("%Y-%m-%d %H:%M UTC"), data["error"])
+                else:
+                    self.assertIsNone(data["until"])
+                    self.assertIn("after the Codex reset", data["error"])
+                self.assertEqual(probes, 2)
+        for kind in ("task", "subagent", "research"):
+            text, probes = self.run_usage_limited_job(kind, limits, "--json")
+            data = json.loads(text)
+            self.assertEqual((data["status"], data["exit"]), ("limit", 75))
+            self.assertNotIn("until", data)
+            self.assertNotIn("error", data)
+            self.assertEqual(probes, 1)
+
+    def test_stopped_review_preserves_brief_and_prints_first_passing_minute(self):
+        # Just above the current rising stop. It will pass within two minutes, days before reset.
+        now = int(time.time())
+        reset = now + 7 * 86400
+        limits = {"secondary": {"window_minutes": 10080, "used_percent": 85.002, "resets_at": reset}}
+        brief = self.root / "review.md"
+        brief.write_text("Review the parser")
+        args = ("--kind", "review", "--artifact", "parser", "--brief-file", str(brief))
+        result = self.run_with_limits(limits, *args, "--json")
+        self.assertEqual(result.returncode, 75)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["status"], "not-started")
+        self.assertIn("This review did not run.", data["error"])
+        until = data["until"]
+        self.assertGreaterEqual(until, (now + 120) * 1000)
+        self.assertLessEqual(until, (time.time() + 120) * 1000)
+        utc = datetime.datetime.fromtimestamp(until / 1000, datetime.timezone.utc)
+        self.assertIn(utc.strftime("%Y-%m-%d %H:%M UTC"), data["error"])
+        self.assertIn(utc.astimezone().strftime("%Y-%m-%d %H:%M %Z"), data["error"])
+        self.assertIn("Do not wait or poll", data["error"])
+        row, = load_crossfeed().read_ledger()
+        self.assertEqual((row["artifact"], row["brief_file"], row["dir"], row["until"]),
+                         ("parser", str(brief), str(self.root.resolve()), until))
+        self.assertNotIn("tier", row)
+        human = self.run_with_limits(limits, *args)
+        self.assertEqual(human.returncode, 75)
+        self.assertIn(b"Report it as not reviewed and rerun the same command after ", human.stderr)
+        self.assertNotIn(b"Do this work yourself", human.stderr)
+
+    def test_stopped_task_keeps_fallback_and_reports_unknown_until(self):
+        limits = {"primary": {"window_minutes": 300, "used_percent": 90}}
+        result = self.run_with_limits(limits, "--kind", "task")
+        self.assertEqual(result.returncode, 75)
+        self.assertIn(b"Do this work yourself.", result.stderr)
+        result = self.run_with_limits(limits, "--kind", "task", "--json")
+        self.assertIsNone(json.loads(result.stdout)["until"])
+
+    def test_stopped_review_leaves_slot_for_first_actual_review(self):
+        args = ("--kind", "review", "--artifact", "parser")
+        limits = {"primary": {"window_minutes": 300, "used_percent": 90}}
+        stopped = self.run_with_limits(limits, *args)
+        self.assertEqual(stopped.returncode, 75)
+        self.assertEqual(self.run_with_limits({}, *args).returncode, 0)
+        self.assertEqual(self.run_with_limits({}, *args).returncode, 2)
+        stop, start, job = load_crossfeed().read_ledger()
+        self.assertEqual((stop["artifact"], start["type"], job["round"]), ("parser", "review-start", 1))
+
     def test_launch_stops_before_allocation_with_exact_message_and_record(self):
         reset = datetime.datetime(2099, 11, 22, 1, 27, tzinfo=datetime.timezone.utc).timestamp()
         limits = {"secondary": {"window_minutes": 10080, "used_percent": 86, "resets_at": reset}}
         argv = self.root / "exec-argv"
-        result = self.run_with_limits(limits, "--kind", "subagent", "--tier", "A",
+        result = self.run_with_limits(limits, "--kind", "subagent",
                                       CLAUDE_CODE_SESSION_ID="session", FAKE_CODEX_ARGV=str(argv))
         reason = "Codex weekly 86% used, at or above the 85% stop (resets 2099-11-22 01:27 UTC)"
         self.assertEqual((result.returncode, result.stdout, result.stderr.decode()),
                          (75, b"", "crossfeed: not started: {}. Do this work yourself.\n".format(reason)))
         record, = load_crossfeed().read_ledger()
         self.assertEqual(record, {"v": 1, "ts": record["ts"], "type": "stop", "reason": reason,
-                                  "codex_weekly": 86, "kind": "subagent", "tier": "A",
+                                  "codex_weekly": 86, "kind": "subagent", "artifact": None,
+                                  "brief_file": None, "dir": str(self.root.resolve()), "until": record["until"],
                                   "session": "session", "resume_of": None})
         self.assertFalse(argv.exists())
         self.assertFalse((self.home / "jobs").exists())

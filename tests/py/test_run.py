@@ -258,19 +258,19 @@ class RunTests(CrossfeedCase):
         return self.home / "jobs" / self.records()[-1]["id"]
 
     def test_ok_job(self):
-        result = self.run_job(["--tier", "A", "--kind", "subagent", "--session", "session-1"])
+        result = self.run_job(["--kind", "subagent", "--session", "session-1"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(b"ok:", result.stdout)
         record, = self.records()
         self.assertEqual(set(record), {
-            "v", "type", "ts", "id", "session", "kind", "tier", "dir", "write", "sandbox", "worktree",
+            "v", "type", "ts", "id", "session", "kind", "dir", "write", "sandbox", "worktree",
             "effort", "model", "model_source", "effort_source", "stakes", "owner_ok", "cause", "started", "wall_s", "status", "exit", "tokens", "codex_thread",
             "codex_edited", "resume_of", "brief_file", "artifact", "round", "role_file", "output_schema",
         })
         self.assertEqual(record["type"], "job")
         self.assertEqual(record["status"], "done")
         self.assertEqual(record["exit"], 0)
-        self.assertEqual(record["tier"], "A")
+        self.assertNotIn("tier", record)
         self.assertEqual(record["kind"], "subagent")
         self.assertEqual(record["session"], "session-1")
         self.assertRegex(record["started"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z\Z")
@@ -354,15 +354,33 @@ class RunTests(CrossfeedCase):
         cache.parent.mkdir(exist_ok=True)
         cache.write_text(json.dumps({"models": [{"slug": slug} for slug in models]}))
 
+    def test_review_usage_limit_is_not_reviewed(self):
+        result = self.run_job(["--kind", "review"], mode="limit")
+        self.assertEqual(result.returncode, 75)
+        self.assertIn(b"This review did not run.", result.stdout)
+        self.assertIn(b"Report it as not reviewed and rerun the same command after the Codex reset.", result.stdout)
+        self.assertNotIn(b"do this work on Claude", result.stdout)
+
+    def test_run_rejects_tier(self):
+        result = self.run_job(["--tier", "B"])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"unrecognized arguments: --tier", result.stderr)
+        self.assertEqual(self.records(), [])
+
+    def test_subagent_judgment_does_not_depend_on_tier(self):
+        job = self.assert_run_model(["--kind", "subagent"], "judge", "table-unverified",
+                                    CROSSFEED_JUDGMENT_MODEL="judge")
+        self.assertNotIn("tier", job)
+
     def test_role_stakes_table(self):
         self.cache("exec-model", "judge-model")
         env = dict(CROSSFEED_EXECUTION_MODEL="exec-model", CROSSFEED_JUDGMENT_MODEL="judge-model")
-        for kind, tier, judge in (("review", "A", True), ("research", "A", True), ("subagent", "B", True),
-                                  ("subagent", "A", False), ("task", "B", False), ("custom", "B", False)):
+        for kind, judge in (("review", True), ("research", True), ("subagent", True),
+                            ("task", False), ("custom", False)):
             for important in (True, False):
                 stakes = "important" if important else "routine"
-                args = ["--kind", kind, "--tier", tier] + (["--stakes", stakes] if important else [])
-                with self.subTest(kind=kind, tier=tier, stakes=stakes):
+                args = ["--kind", kind] + (["--stakes", stakes] if important else [])
+                with self.subTest(kind=kind, stakes=stakes):
                     model = "judge-model" if important or judge else "exec-model"
                     job = self.assert_run_model(args, model, "table", **env)
                     effort = "xhigh" if important and judge else "high"
@@ -829,6 +847,8 @@ class RunTests(CrossfeedCase):
                 data = json.loads(result.stdout)
                 self.assertIn("85% stop" if code == 75 else "brief must not be empty", data.pop("error"))
                 self.assertEqual(result.returncode, code, result.stderr)
+                if code == 75:
+                    self.assertIsNone(data.pop("until"))
                 self.assertEqual(data, {
                     "id": None, "status": "not-started", "exit": code, "result_path": None, "result": "",
                     "codex_edited": [],
@@ -923,7 +943,7 @@ class RunTests(CrossfeedCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         record, = self.records()
         self.assertEqual(record["dir"], str(self.root.resolve()))
-        self.assertEqual(record["tier"], "B")
+        self.assertNotIn("tier", record)
         self.assertEqual(record["kind"], "task")
 
 

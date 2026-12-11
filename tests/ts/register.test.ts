@@ -26,7 +26,7 @@ function setup(on: On) {
     spawns: [] as AgentSpawnInput[], denySpawn: false,
     failUsage: false, contextTokens: undefined as unknown,
     usageArgs: [] as SessionUsageArgs[], contextFailure: '' as '' | 'deny' | 'throw',
-    breakdown: undefined as Partial<SessionContextBreakdown> | undefined, breakdownGate: undefined as Promise<void> | undefined,
+    breakdown: undefined as Partial<SessionContextBreakdown> | undefined,
     breakdownFailure: '' as '' | 'deny' | 'throw',
     now: BASE, quota: processResult(JSON.stringify(QUOTA)), rejectProcess: false, failClock: false,
     usage: [] as SessionRateLimit[], cwd: CWD, failCwd: false,
@@ -73,7 +73,6 @@ function setup(on: On) {
   on('session.measure', (_$, e) => ({ changed: e.changed }))
   on('session.usage', async (_$, args) => {
     world.usageArgs.push(args)
-    if (args.breakdown) await world.breakdownGate
     const failure = args.breakdown ? world.breakdownFailure : world.contextFailure
     if (failure === 'deny') return { deny: 'unavailable' }
     if (failure === 'throw') throw new Error('usage unavailable')
@@ -237,7 +236,7 @@ function command($: Engine, args: string) {
   return $.command.run({ command: 'crossfeed', args, origin: ORIGIN, presentation: { isFullscreen: false, columns: 80 } })
 }
 
-test('startup reads quota and measure routes tier A with the current directory and session', async ($, on) => {
+test('startup reads quota and measure routes tier B with the current directory and session', async ($, on) => {
   const world = setup(on)
   await start($)
   await measure($, world, 5)
@@ -327,7 +326,7 @@ test('crossfeed commands describe decisions, switch modes, report and give usage
   await start($)
   await measure($, world, 5)
   expect((await command($, '')).text).toBe((await command($, 'status')).text)
-  expect((await command($, 'status')).text?.includes('tier A calls: handed to Codex')).toBe(true)
+  expect((await command($, 'status')).text?.includes('tier B calls: handed to Codex')).toBe(true)
   expect(await command($, 'off')).toEqual({ text: 'crossfeed mode: off (this session)' })
   expect(await $.tool.call(AGENT)).toEqual(AGENT_RESULT)
   expect(await command($, 'always')).toEqual({ text: 'crossfeed mode: auto (this session)' })
@@ -423,9 +422,9 @@ test('handoffs stash the exact prompt then deny with the exact saved-brief comma
   expect(world.processes[2]).toEqual({ argv: ['python3', '-I', script, 'stash'], stdin: prompt, timeout: 5000 })
   expect(result.deny).toBe([
     'crossfeed: run this on Codex instead of a Claude subagent.',
-    'Why: tier A (has a check command and is implementation-type work). Claude 5h 5%; Codex weekly 18%.',
+    'Why: Claude 5h 5%; Codex weekly 18%.',
     'The brief you just wrote is saved. Start this as a background Bash command:',
-    `python3 -I '${script}' run --tier A --kind subagent --dir '${CWD}' --write --session 'test-session' --brief-file '/tmp/检查 brief.md'`,
+    `python3 -I '${script}' run --kind subagent --dir '${CWD}' --session 'test-session' --brief-file '/tmp/检查 brief.md'`,
     'Add --write if the task must change files, drop it if not. Wait for the exit notification and do not poll. Check the result before you report it.',
   ].join('\n'))
   expect(world.agents.length).toBe(0)
@@ -609,11 +608,11 @@ test('each routing decision is logged with the same sentence shown in status', a
   expect((await command($, 'status')).text?.includes('last subagent call: none yet')).toBe(true)
   await measure($, world, 5)
   for (const [call, expected] of [
-    [AGENT, 'handed to Codex (has a check command and is implementation-type work)'],
+    [AGENT, 'handed to Codex (not design or front-end work)'],
     [{ ...AGENT, subagent_type: 'Explore' }, 'stayed on Claude (type Explore keeps its own setup)'],
     [{ ...AGENT, agentId: 'child' }, 'stayed on Claude (call belongs to a subagent)'],
     [{ ...AGENT, prompt: 'Design a UI' }, 'stayed on Claude (tier C stays on Claude)'],
-    [{ ...AGENT, description: 'Research', prompt: 'Research the protocol and report with sources. '.repeat(4) }, 'handed to Codex (no check command)'],
+    [{ ...AGENT, description: 'Research', prompt: 'Research the protocol and report with sources. '.repeat(4) }, 'handed to Codex (not design or front-end work)'],
   ] as const) {
     const before = world.logs.length
     await $.tool.call(call)
@@ -1064,7 +1063,7 @@ test('a hand-off is recorded after its brief is saved, with the saved path', asy
   expect(result.deny?.startsWith('crossfeed:')).toBe(true)
   expect(world.sequence.indexOf('stash') < world.sequence.indexOf('decision')).toBe(true)
   expect(decisions(world)).toEqual([expect.objectContaining({
-    description: 'Implement parser', tier: 'A', handed_off: true, reason: 'Codex has headroom', brief_file: '/tmp/检查 brief.md',
+    description: 'Implement parser', tier: 'B', handed_off: true, reason: 'Codex has headroom', brief_file: '/tmp/检查 brief.md',
   })])
   world.rejectStash = true
   await $.tool.call(AGENT)
@@ -1118,7 +1117,7 @@ test('overlapping calls each record and log their own decision', async ($, on) =
   expect(decisions(world).map(record => [record.description, record.handed_off])).toEqual([['Research vendors', false], ['Implement parser', true]])
   expect(world.logs.filter(line => line.startsWith('last subagent call:'))).toEqual([
     'last subagent call: stayed on Claude (tier C stays on Claude)',
-    'last subagent call: handed to Codex (has a check command and is implementation-type work)',
+    'last subagent call: handed to Codex (not design or front-end work)',
   ])
 })
 
@@ -1672,7 +1671,6 @@ function summaries(world: ReturnType<typeof setup>) {
 }
 
 const NOTE_200 = (k: number) => `crossfeed: the context is about ${k}k tokens, and each main-loop request re-reads all of it. Saving the current item's state when it finishes and asking the user to /clear lets the next item start in a fresh conversation.`
-const NOTE_300 = (k: number, estimate = 'Automatic compaction drops detail when it runs.') => `crossfeed: the context is about ${k}k tokens. ${estimate} Recording in-flight work in the project's state file or notes now preserves it across compaction.`
 
 for (const gate of ['off', 'reserve', 'headroom', 'subagent', '89 percent']) {
   test(`A5 reminder gates: ${gate}`, async ($, on) => {
@@ -1700,19 +1698,19 @@ test('A7 tier boundaries and rearming', async ($, on) => {
   await start($)
   for (const [size, expected] of [
     [100000, []], [199999, []], [210000, [NOTE_200(210)]], [150000, []], [210000, []],
-    [320000, [NOTE_300(320)]], [320000, []], [250000, []], [149999, []],
-    [200000, [NOTE_200(200)]], [299999, []], [300000, [NOTE_300(300)]],
+    [320000, []], [320000, []], [250000, []], [149999, []],
+    [200000, [NOTE_200(200)]], [299999, []], [300000, []],
   ] as const) {
     world.contextTokens = size
     expect((await $.prompt.submit(PROMPT)).context ?? []).toEqual(expected)
   }
-  expect(summaries(world)).toBe(2)
-  // Both session boundaries restore both tiers. Starting high marks the lower one sent.
+  expect(summaries(world)).toBe(0)
+  // Both session boundaries re-arm the notice, even when the next conversation starts above 300k.
   for (const reason of ['clear', 'resume'] as const) {
     await $.session.end({ sessionId: world.sessionId, resume: { id: world.sessionId }, reason })
     world.sessionId = `after-${reason}`
     world.contextTokens = 320000
-    expect((await $.prompt.submit(PROMPT)).context).toEqual([NOTE_300(320)])
+    expect((await $.prompt.submit(PROMPT)).context).toEqual([NOTE_200(320)])
     world.contextTokens = 250000
     expect((await $.prompt.submit(PROMPT)).context ?? []).toEqual([])
   }
@@ -1745,32 +1743,33 @@ for (const estimate of ['enabled', 'disabled', 'missing', 'zero', 'throw', 'deny
     await $.tool.call(WORKFLOW)
     expect(summaries(world)).toBe(0)
     world.contextTokens = 320000
-    const expected = NOTE_300(320, estimate === 'enabled' ? 'Automatic compaction runs at about 367k tokens and drops detail.' : undefined)
+    const expected = NOTE_200(320)
     expect((await $.tool.call(WORKFLOW)).context).toEqual([expected])
     expect((await $.tool.call(WORKFLOW)).context ?? []).toEqual([])
-    expect(summaries(world)).toBe(1)
+    expect(summaries(world)).toBe(0)
   })
 }
 
 for (const during of ['overlap', 'clear', 'off']) {
-  test(`A7 held breakdown: ${during}`, async ($, on) => {
+  test(`A7 held context read: ${during}`, async ($, on) => {
     const world = setup(on)
     await start($)
     world.contextTokens = 320000
     let release!: () => void
-    world.breakdownGate = new Promise(resolve => { release = resolve })
+    world.holdUsageReadAt = world.usageReads + 1
+    world.usageReadGate = new Promise(resolve => { release = resolve })
     const first = $.tool.call(BASH)
-    await waitForBackground(() => summaries(world) === 1)
+    await waitForBackground(() => world.usageHeld)
     if (during === 'clear') await $.session.end({ reason: 'clear', sessionId: world.sessionId, resume: { id: world.sessionId } })
     if (during === 'off') await command($, 'off')
-    if (during === 'overlap') expect((await $.tool.call(BASH)).context).toEqual(['existing tool context'])
+    if (during === 'overlap') expect((await $.tool.call(BASH)).context).toEqual(['existing tool context', NOTE_200(320)])
     release()
-    expect((await first).context).toEqual(during === 'overlap' ? ['existing tool context', NOTE_300(320)] : ['existing tool context'])
-    expect(summaries(world)).toBe(1)
+    expect((await first).context).toEqual(['existing tool context'])
+    expect(summaries(world)).toBe(0)
     expect(nudgeRows(world).length).toBe(during === 'overlap' ? 1 : 0)
     if (during === 'off') {
       await command($, 'auto')
-      expect((await $.prompt.submit(PROMPT)).context).toEqual([NOTE_300(320)])
+      expect((await $.prompt.submit(PROMPT)).context).toEqual([NOTE_200(320)])
     }
   })
 }
@@ -1795,7 +1794,6 @@ test('A8 delivery and message end rows', async ($, on) => {
     { ...base, kind: 'context', tier: 200000, context: 200001 },
     { ...stretch, calls: 12, seq: 1 }, { ...stretch, calls: 24, seq: 2 },
     { ...base, kind: 'stretch-end', calls: 25, reminders: 2 },
-    { ...base, kind: 'context', tier: 300000, context: 320000 },
   ])
 })
 
@@ -1880,13 +1878,13 @@ for (const [path, tokens] of [['prompt', 200000], ['prompt', 300000], ['tool', 2
     const delivery = event.then(result => { delivered = true; return result.context })
     try {
       await waitForBackground(() => world.nudges.length === 1 && delivered)
-      const notice = tokens === 300000 ? NOTE_300(300) : NOTE_200(tokens / 1000)
+      const notice = NOTE_200(tokens / 1000)
       expect(await delivery).toEqual(path === 'tool' ? ['existing tool context', notice] : [notice])
       expect(world.writtenNudges).toEqual([])
     } finally { release() }
     await waitForBackground(() => world.writtenNudges.length === 1)
     expect(world.writtenNudges).toEqual([{ type: 'nudge', session: world.sessionId, kind: 'context',
-      tier: tokens === 300000 ? 300000 : 200000, context: tokens }])
+      tier: 200000, context: tokens }])
   })
 }
 

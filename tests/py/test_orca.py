@@ -181,7 +181,7 @@ class OrcaTests(CrossfeedCase):
                     selected = prefix + middle + ["--agent=" + destination]
                     result = self.invoke(args, movable=True)
                     row = self.row("route")
-                    self.assertEqual((row["provider"], row["planned"], row["tier"]), (destination, agent, "A"))
+                    self.assertEqual((row["provider"], row["planned"], row["tier"]), (destination, agent, "B"))
                     message = f"crossfeed: selected {destination} instead of {agent}: {row['reason']}\n"
                     self.started(result, [ACCOUNTS, selected], message.encode())
 
@@ -206,7 +206,7 @@ class OrcaTests(CrossfeedCase):
                 with patch.dict(os.environ, self.env, clear=True):
                     self.assertEqual(self.cf._orca_brief("orca", {"spec-file": path.name}), (brief, None))
                 self.started(self.invoke(args), [ACCOUNTS, args])
-                self.assertEqual(self.row("run")["tier"], "A")
+                self.assertEqual(self.row("run")["tier"], "B")
         del self.env["ORCA_CLI_CWD"]
         args = START + ["--spec-file=specs/" + path.name]
         self.started(self.invoke(args), [ACCOUNTS, args])
@@ -235,7 +235,7 @@ class OrcaTests(CrossfeedCase):
         self.env["ORCA_CLI_CWD"] = str(caller)
         args = START + ["--spec-file=via/../brief.md"]
         self.started(self.invoke(args), [ACCOUNTS, args])
-        self.assertEqual(self.row("run")["tier"], "A")
+        self.assertEqual(self.row("run")["tier"], "B")
 
     def test_task_lookup_defer_includes_run_and_local_retry(self):
         reset = int(time.time()) + 3600
@@ -248,7 +248,7 @@ class OrcaTests(CrossfeedCase):
         self.assertEqual(result.returncode, 75, result.stderr)
         self.assertEqual(self.calls(), [ACCOUNTS, TASKS + ["--from", "handle"]])
         row = self.row("defer")
-        self.assertEqual(row["tier"], "A")
+        self.assertEqual(row["tier"], "B")
         receipt = json.loads(result.stdout)
         local = datetime.datetime.fromisoformat(receipt["untilLocal"])
         self.assertIn(local.utcoffset(), (datetime.timedelta(hours=-7), datetime.timedelta(hours=-8)))

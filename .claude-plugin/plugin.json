@@ -11,7 +11,7 @@
     "mode": {
       "type": "string",
       "title": "Crossfeed mode",
-      "description": "auto hands off eligible tier A and B calls while Codex has headroom. off stops steering.",
+      "description": "auto hands off eligible tier B calls while Codex has headroom. off stops steering.",
       "options": [
         "auto",
         "always",

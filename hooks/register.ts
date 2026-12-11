@@ -289,23 +289,11 @@ async function readContext($: EngineInterface): Promise<number | undefined> {
   catch (error) { logFailure($, `context read failed: ${errorText(error)}`); return undefined }
 }
 
-async function compactThreshold($: EngineInterface): Promise<number | undefined> {
-  try {
-    const { breakdown } = (await $.session.usage({ breakdown: 'summary' })).context
-    return breakdown?.isAutoCompactEnabled === true ? positiveTokens(breakdown.autoCompactThreshold) : undefined
-  } catch (error) { logFailure($, `context breakdown failed: ${errorText(error)}`); return undefined }
-}
-
 async function mainLoopNotices($: EngineInterface, core: Core, script: string, writes: StretchWrites,
   now: number, current: () => boolean, tool?: string): Promise<string[]> {
   const context = await readContext($)
   if (!current()) return []
-  const finish = core.observeContext(context)
-  if (finish) {
-    const threshold = await compactThreshold($)
-    if (!current()) return []
-    finish(threshold)
-  }
+  core.observeContext(context)
   const reminder = tool === undefined ? undefined : core.toolCall(tool, now, context)
   const notices = core.takeNotices(now, reminder)
   for (const notice of notices) {
@@ -507,7 +495,7 @@ export const register: Register = (on, options) => {
     }
     const cwd = await $.session.cwd()
     const briefFile = await stashBrief($, script, e.prompt)
-    const deny = core.denial(route, e, cwd, decidedAt, record, briefFile)
+    const deny = core.denial(e, cwd, decidedAt, record, briefFile)
     try { $.ui.log(decision) } catch { /* Logging must not block the handoff. */ }
     await recordEvent($, script, { type: 'decision', ...record, brief_file: briefFile ?? null })
     return { deny }

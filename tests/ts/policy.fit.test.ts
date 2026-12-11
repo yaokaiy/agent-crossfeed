@@ -53,7 +53,7 @@ test('eligible rejects empty briefs and every unsupported tool pattern', async (
 
 test('fit treats short briefs by their content', async () => {
   for (const prompt of ['', '\r\n ', 'x'.repeat(60), ' '.repeat(50) + 'x'.repeat(99)]) {
-    expect(fit({ prompt })).toEqual({ tier: 'B', reason: 'no check command' })
+    expect(fit({ prompt })).toEqual({ tier: 'B', reason: 'not design or front-end work' })
   }
   expect(fit({ prompt: 'Design the API for the billing module. ' + implementation + ' Check: pytest' })).toEqual({
     tier: 'C', reason: 'design or front-end judgment',
@@ -61,23 +61,23 @@ test('fit treats short briefs by their content', async () => {
   expect(fit({ prompt: implementation, description: 'Review UI layout' }).tier).toBe('C')
 })
 
-test('fit requires a check command and implementation work for tier A', async () => {
+test('fit groups implementation and research in tier B regardless of check command', async () => {
   expect(fit({ prompt: implementation + ' Check: pytest tests/test_parser.py' })).toEqual({
-    tier: 'A', reason: 'has a check command and is implementation-type work',
+    tier: 'B', reason: 'not design or front-end work',
   })
-  expect(fit({ prompt: implementation })).toEqual({ tier: 'B', reason: 'no check command' })
+  expect(fit({ prompt: implementation })).toEqual({ tier: 'B', reason: 'not design or front-end work' })
   const research = 'Research which vendors support X and report with sources. '.repeat(4)
   expect(fit({ prompt: research }).tier).toBe('B')
-  expect(fit({ prompt: research + ' Check: pytest' })).toEqual({ tier: 'B', reason: 'not implementation-type work' })
+  expect(fit({ prompt: research + ' Check: pytest' })).toEqual({ tier: 'B', reason: 'not design or front-end work' })
 })
 
 test('fit limits design matching to the description and first 300 prompt characters', async () => {
   const prompt = 'Read the supplied documents. '.padEnd(1999, ' ') + 'design'
-  expect(fit({ prompt })).toEqual({ tier: 'B', reason: 'no check command' })
+  expect(fit({ prompt })).toEqual({ tier: 'B', reason: 'not design or front-end work' })
 })
 
 test('fit handles non-ASCII and CRLF briefs and the exact length boundary', async () => {
-  expect(fit({ prompt: 'Implement 检查 naïve parser.\r\n'.repeat(6) + 'Check: python3 -m unittest' }).tier).toBe('A')
+  expect(fit({ prompt: 'Implement 检查 naïve parser.\r\n'.repeat(6) + 'Check: python3 -m unittest' }).tier).toBe('B')
   expect(fit({ prompt: 'x'.repeat(100) }).tier).toBe('B')
 })
 
@@ -107,10 +107,16 @@ test('fit recognises the spellings the documentation lists', async () => {
   const pad = ' See the requirements in the brief.'
   expect(fit({ prompt: 'Rework the front end of the settings page.' + pad }).tier).toBe('C')
   expect(fit({ prompt: 'We are brainstorming names for the new module.' + pad }).tier).toBe('C')
-  expect(fit({ prompt: 'Make pass the suite in tests/test_parser.py again.' + pad + ' Check: pytest tests/test_parser.py' }).tier).toBe('A')
+  expect(fit({ prompt: 'Make pass the suite in tests/test_parser.py again.' + pad + ' Check: pytest tests/test_parser.py' }).tier).toBe('B')
 })
 
 test('the Codex stop accepts a fractional percentage through 100 inclusive', async () => {
   for (const stop of [0.1, 85, 99.9, 100]) expect(toConfig({ codexStopPercent: stop }).codexStopPercent).toBe(stop)
   for (const stop of [0, -1, 100.1, 101, NaN, Infinity, '85']) expect(toConfig({ codexStopPercent: stop }).codexStopPercent).toBe(85)
+})
+
+test('fit returns only B or C for implementation briefs with checks', async () => {
+  for (const [prompt, tier] of [['implement with pytest', 'B'], ['design with pytest', 'C']] as const) {
+    expect(fit({ prompt }).tier).toBe(tier)
+  }
 })

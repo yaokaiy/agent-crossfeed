@@ -15,7 +15,7 @@ const C = { prompt: 'Design the API for the billing module. '.repeat(4) }
 
 function agentCall(core: Core, call: AgentCall, cwd: string, now: number): { deny: string } | undefined {
   const route = core.route(call, now)
-  return route ? { deny: core.denial(route, call, cwd, now, core.lastRecord()!) } : undefined
+  return route ? { deny: core.denial(call, cwd, now, core.lastRecord()!) } : undefined
 }
 
 function codex(now = BASE): CodexReading {
@@ -141,14 +141,14 @@ test('status explains the shed threshold, short-window lines and missing or expi
   expect(line(RESET)).toEqual(['Claude 5h short window (shed line 84%): unknown (reading expired at reset)'])
 })
 
-test('tier A is denied in a fresh low-usage window with a quoted write command', async () => {
+test('implementation is handed off in a fresh low-usage window with a quoted command', async () => {
   const core = createCore(DEFAULTS, SCRIPT, 'session-1')
   core.setCodex(codex())
   measure(core, 5)
   const deny = agentCall(core, A, CWD, BASE)?.deny ?? ''
   expect(deny.startsWith('crossfeed:')).toBe(true)
-  expect(deny.includes('--tier A')).toBe(true)
-  expect(deny.includes('--write')).toBe(true)
+  expect(deny.includes('--tier')).toBe(false)
+  expect(deny.split('\n')[3]?.includes('--write')).toBe(false)
   expect(deny.includes("--dir '/tmp/it'\\''s 检查'")).toBe(true)
   expect(deny.includes("--session 'session-1'")).toBe(true)
   expect(deny.includes('Claude 5h 5%; Codex weekly 18%.')).toBe(true)
@@ -181,7 +181,7 @@ test('tier B works at low pressure and uses a read-only command', async () => {
   expect(agentCall(core, B, CWD, BASE)).not.toBe(undefined)
   heavy(core)
   const deny = agentCall(core, B, CWD, BASE + 20 * MINUTE)?.deny ?? ''
-  expect(deny.includes('--tier B')).toBe(true)
+  expect(deny.includes('--kind subagent')).toBe(true)
   expect(deny.split('\n')[3]?.includes('--write')).toBe(false)
   expect(deny.includes('on pace for 300%')).toBe(true)
   cleanStatus(core, BASE + 20 * MINUTE)
@@ -290,7 +290,7 @@ test('off mode suppresses steering notices and reminders and mode changes stay l
   expect(core.userPrompt()).toEqual([])
   for (let i = 0; i < 20; i++) expect(core.toolCall('Bash')).toBe(undefined)
   core.setMode('auto')
-  expect(agentCall(core, B, CWD, BASE + 25 * MINUTE)?.deny.includes('--tier B')).toBe(true)
+  expect(agentCall(core, B, CWD, BASE + 25 * MINUTE)?.deny.includes('--kind subagent')).toBe(true)
   expect(DEFAULTS.mode).toBe('auto')
   expect(createCore(DEFAULTS, SCRIPT).status(BASE)).toBe('crossfeed auto · codex unavailable · waiting for a reading')
 })
@@ -322,21 +322,21 @@ test('status reports current readings and selects the longest Codex window', asy
 test('describe explains both tier decisions immediately after the status line', async () => {
   const core = createCore(DEFAULTS, SCRIPT)
   expect(core.describe(BASE).split('\n').slice(1, 3)).toEqual([
-    'tier A calls: stay on Claude (no Codex reading)',
     'tier B calls: stay on Claude (no Codex reading)',
+    'tier C calls: stay on Claude (no Codex reading)',
   ])
   measure(core, 0)
   core.setCodex(codex())
   expect(core.describe(BASE).split('\n').slice(1, 3)).toEqual([
-    'tier A calls: handed to Codex', 'tier B calls: handed to Codex',
+    'tier B calls: handed to Codex', 'tier C calls: stay on Claude (tier C stays on Claude)',
   ])
   heavy(core)
   expect(core.describe(BASE + 20 * MINUTE).split('\n').slice(1, 3)).toEqual([
-    'tier A calls: handed to Codex', 'tier B calls: handed to Codex',
+    'tier B calls: handed to Codex', 'tier C calls: stay on Claude (tier C stays on Claude)',
   ])
   core.setMode('off')
   expect(core.describe(BASE).split('\n').slice(1, 3)).toEqual([
-    'tier A calls: stay on Claude (crossfeed is off)', 'tier B calls: stay on Claude (crossfeed is off)',
+    'tier B calls: stay on Claude (crossfeed is off)', 'tier C calls: stay on Claude (crossfeed is off)',
   ])
 })
 
@@ -370,13 +370,13 @@ test('route returns the fit reason and denial uses the saved file or a safe fall
   measure(core, 5)
   const call = { ...A, prompt: A.prompt + '\r\nCROSSFEED_BRIEF_' + BASE.toString(36) + '\r\n$(touch pwned)' }
   const route = core.route(call, BASE)
-  expect(route).toEqual({ tier: 'A', reason: 'has a check command and is implementation-type work' })
+  expect(route).toEqual({ tier: 'B', reason: 'not design or front-end work' })
   if (!route) throw new Error('expected handoff')
-  const saved = core.denial(route, call, CWD, BASE, core.lastRecord()!, '/tmp/检查 brief.md')
+  const saved = core.denial(call, CWD, BASE, core.lastRecord()!, '/tmp/检查 brief.md')
   expect(saved.includes("--brief-file '/tmp/检查 brief.md'")).toBe(true)
   expect(saved.includes('The brief you just wrote is saved.')).toBe(true)
   expect(saved.includes('<<')).toBe(false)
-  const fallback = core.denial(route, call, CWD, BASE, core.lastRecord()!)
+  const fallback = core.denial(call, CWD, BASE, core.lastRecord()!)
   const delimiter = fallback.split('\n')[5] ?? ''
   expect(delimiter.startsWith('CROSSFEED_BRIEF_' + BASE.toString(36))).toBe(true)
   expect(call.prompt.includes(delimiter)).toBe(false)
@@ -394,9 +394,9 @@ test('describe remembers the last actual decision and preserves policy reasons',
   expect(last()).toBe('last subagent call: stayed on Claude (no Codex reading)')
   core.setCodex(codex())
   core.route(A, BASE)
-  expect(last()).toBe('last subagent call: handed to Codex (has a check command and is implementation-type work)')
+  expect(last()).toBe('last subagent call: handed to Codex (not design or front-end work)')
   core.setMode('off')
-  expect(last()).toBe('last subagent call: handed to Codex (has a check command and is implementation-type work)')
+  expect(last()).toBe('last subagent call: handed to Codex (not design or front-end work)')
   core.route(A, BASE)
   expect(last()).toBe('last subagent call: stayed on Claude (crossfeed is off)')
   core.setMode('auto')
@@ -405,10 +405,10 @@ test('describe remembers the last actual decision and preserves policy reasons',
   core.route(C, BASE)
   expect(last()).toBe('last subagent call: stayed on Claude (tier C stays on Claude)')
   core.route(B, BASE)
-  expect(last()).toBe('last subagent call: handed to Codex (no check command)')
+  expect(last()).toBe('last subagent call: handed to Codex (not design or front-end work)')
   core.setCodex({ ...codex(), windows: [{ minutes: 10080, usedPercent: 84 }] })
   core.route(A, BASE)
-  expect(last()).toBe('last subagent call: handed to Codex (has a check command and is implementation-type work)')
+  expect(last()).toBe('last subagent call: handed to Codex (not design or front-end work)')
 })
 
 const LIMIT_RESET = Date.parse('2026-11-23T22:00:00Z')
@@ -538,10 +538,10 @@ const RECORD_BASE = {
 
 test('a hand-off decision is recorded with its tier, policy reason and readings', async () => {
   const core = decisionCore()
-  expect(core.route({ ...A, description: 'Implement parser' }, BASE)?.tier).toBe('A')
+  expect(core.route({ ...A, description: 'Implement parser' }, BASE)?.tier).toBe('B')
   expect(core.lastRecord()).toEqual({
     ...RECORD_BASE, description: 'Implement parser', brief_chars: A.prompt.length, eligible: true,
-    tier: 'A', tier_reason: 'has a check command and is implementation-type work', handed_off: true, reason: 'Codex has headroom',
+    tier: 'B', tier_reason: 'not design or front-end work', handed_off: true, reason: 'Codex has headroom',
   })
 })
 
@@ -565,7 +565,7 @@ test('off mode records no decision and missing readings are null, not zero', asy
   fresh.route(A, BASE)
   expect(fresh.lastRecord()).toEqual({
     ...RECORD_BASE, session: null, main_model: null, five_hour: null, codex_headroom: 0, codex_weekly: null, codex_age_s: null,
-    brief_chars: A.prompt.length, eligible: true, tier: 'A', tier_reason: 'has a check command and is implementation-type work',
+    brief_chars: A.prompt.length, eligible: true, tier: 'B', tier_reason: 'not design or front-end work',
     handed_off: false, reason: 'no Codex reading',
   })
   heavy(fresh)
@@ -594,9 +594,9 @@ test('a decision records a model limit for diagnostics', async () => {
 
 test('a record keeps the exact headroom the decision used', async () => {
   const core = decisionCore()
-  // Positive headroom below 0.5 still routes tier A.
+  // Positive headroom below 0.5 still routes tier B.
   core.setCodex({ windows: [{ minutes: 10080, usedPercent: 80.7145, resetsAt: BASE + 5 * 1440 * MINUTE }], limitReached: false, readAt: BASE })
-  expect(core.route(A, BASE)?.tier).toBe('A')
+  expect(core.route(A, BASE)?.tier).toBe('B')
   const record = core.lastRecord()
   expect(record?.reason).toBe('Codex has headroom')
   expect((record?.codex_headroom ?? 1) < 0.5).toBe(true)
@@ -604,11 +604,11 @@ test('a record keeps the exact headroom the decision used', async () => {
 
 test('a refusal built from the decision record states the readings of that decision', async () => {
   const core = decisionCore()
-  const route = core.route(A, BASE)
+  core.route(A, BASE)
   const record = core.lastRecord()
   measure(core, 65, BASE + 1000)
   core.setCodex({ ...codex(BASE + 1000), windows: [{ minutes: 10080, usedPercent: 40, resetsAt: BASE + 5 * 1440 * MINUTE }] })
-  const deny = core.denial(route!, A, CWD, BASE + 1000, record!)
+  const deny = core.denial(A, CWD, BASE + 1000, record!)
   expect(deny.includes('Claude 5h 5%; Codex weekly 18%.')).toBe(true)
 })
 
@@ -616,13 +616,13 @@ test('a refusal built from the decision record states the forecast of that decis
   const core = createCore(DEFAULTS, SCRIPT)
   heavy(core)
   const decided = BASE + 20 * MINUTE
-  const route = core.route(A, decided)
+  core.route(A, decided)
   const record = core.lastRecord()
   const F = record?.forecast ?? NaN
   expect(Number.isFinite(F)).toBe(true)
   // A much faster rise afterwards changes the live forecast.
   measure(core, 90, decided + MINUTE)
-  const deny = core.denial(route!, A, CWD, decided + MINUTE, record!)
+  const deny = core.denial(A, CWD, decided + MINUTE, record!)
   expect(deny.includes(`Claude 5h 20%, on pace for ${Math.round(F)}%`)).toBe(true)
 })
 
@@ -719,7 +719,7 @@ test('short implementation, design and zero headroom', async () => {
   const core = createCore(DEFAULTS, SCRIPT)
   const implementation = { prompt: 'Run pytest and fix the failing test' }
   core.setCodex({ ...codex(), windows: [{ minutes: 10080, usedPercent: 84.9 }] })
-  expect(core.route(implementation, BASE)?.tier).toBe('A')
+  expect(core.route(implementation, BASE)?.tier).toBe('B')
   expect(core.route({ prompt: 'Design a new dashboard layout' }, BASE)).toBe(undefined)
   expect(core.route({ prompt: 'Summarize the findings' }, BASE)?.tier).toBe('B')
   core.setCodex({ ...codex(), limitReached: true })
@@ -805,17 +805,28 @@ test('A7 queued context notice order', async () => {
   const core = stretchCore()
   measure(core, 85)
   core.observeContext(210000)
-  core.observeContext(320000)?.()
+  core.observeContext(320000)
   const notes = core.takeNotices()
   expect(notes.length).toBe(2)
   expect(notes[0]?.text).toContain('pressure')
-  expect(notes[1]?.text).toContain('320k tokens')
+  expect(notes[1]?.text).toContain('210k tokens')
   core.observeContext(140000)
   core.observeContext(210000)
   core.setMode('off')
   expect(core.takeNotices()).toEqual([])
   core.setMode('auto')
-  core.observeContext(320000)?.()
+  core.observeContext(320000)
   core.newConversation('next')
+  expect(core.takeNotices()).toEqual([])
+})
+
+test('crossing 300k keeps the single 200k notice', async () => {
+  const core = stretchCore()
+  core.observeContext(320000)
+  core.observeContext(330000)
+  expect(core.takeNotices().map(note => note.nudge)).toEqual([
+    { kind: 'context', session: null, tier: 200000, context: 320000 },
+  ])
+  core.observeContext(340000)
   expect(core.takeNotices()).toEqual([])
 })

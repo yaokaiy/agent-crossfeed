@@ -112,8 +112,8 @@ class RecordTests(CrossfeedCase):
         context = {"type": "nudge", "kind": "context", "session": None, "tier": 200000, "context": 200001}
         end = {"type": "nudge", "kind": "stretch-end", "session": "s", "calls": 25, "reminders": 2}
         good = [NUDGE, dict(NUDGE, context=210000, seq=1), dict(NUDGE, context=None, seq=2),
-                context, dict(context, tier=300000, context=310000), end]
-        bad = [dict(NUDGE, seq=0), dict(NUDGE, seq=True), dict(NUDGE, context="1"), dict(NUDGE, context=-1),
+                context, end]
+        bad = [dict(context, tier=300000, context=310000), dict(NUDGE, seq=0), dict(NUDGE, seq=True), dict(NUDGE, context="1"), dict(NUDGE, context=-1),
                dict(context, tier=250000), dict(context, tier=200000.0), dict(context, context=False),
                dict(context, session=""), dict(end, reminders=0), dict(end, session=5), dict(end, calls=True),
                {k: v for k, v in context.items() if k != "context"},
@@ -123,4 +123,4 @@ class RecordTests(CrossfeedCase):
         self.assertEqual([{k: v for k, v in row.items() if k not in ("ts", "v")} for row in rows], good)
         report = run_crossfeed(["report"], env=self.env)
         self.assertEqual(report.returncode, 0, report.stderr)
-        self.assertIn("nudges: balance on 0, balance off 0, stretch 3, context 2", report.stdout.decode().splitlines())
+        self.assertIn("nudges: balance on 0, balance off 0, stretch 3, context 1", report.stdout.decode().splitlines())

@@ -1,6 +1,6 @@
 import type { Config, Mode } from './config'
 
-export type Tier = 'A' | 'B' | 'C'
+export type Tier = 'B' | 'C'
 export type HandOffReason = 'limit' | 'pressure'
 
 export type AgentCall = {
@@ -38,13 +38,7 @@ export function fit(call: AgentCall): { tier: Tier; reason: string } {
   if (/\b(design|architect\w*|ux|ui|front[- ]?end|css|styling|layout|look and feel|naming|brainstorm\w*)\b/i.test(head)) {
     return { tier: 'C', reason: 'design or front-end judgment' }
   }
-  if (!/\b(pytest|unittest|npm (run )?test|pnpm (run )?test|yarn test|cargo test|go test|make (test|check)|tox|jest|vitest|mvn test|gradle test|ctest|rspec|claude plugin test)\b/i.test(call.prompt)) {
-    return { tier: 'B', reason: 'no check command' }
-  }
-  if (/\b(implement\w*|refactor\w*|migrat\w+|rename|port|convert|fix\w* (the )?(failing|broken)|make (.{0,40} )?pass|reproduc\w+|bisect|triage|logs?|flaky|upgrade|bump)\b/i.test(head + call.prompt)) {
-    return { tier: 'A', reason: 'has a check command and is implementation-type work' }
-  }
-  return { tier: 'B', reason: 'not implementation-type work' }
+  return { tier: 'B', reason: 'not design or front-end work' }
 }
 
 export type ClaudeReading = {

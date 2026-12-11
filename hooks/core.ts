@@ -6,9 +6,9 @@ import { breakerNotice, contextNotice, limitLines, limitNotice, denyText, dispat
 
 import type { LimitFact } from './text'
 
-export type Route = { tier: 'A' | 'B'; reason: string }
+export type Route = { tier: 'B'; reason: string }
 type Stretch = { session: string | null; kind: 'stretch'; reasons: HandOffReason[]; calls: number; context: number | null; seq: number }
-type ContextNudge = { session: string | null; kind: 'context'; tier: 200000 | 300000; context: number }
+type ContextNudge = { session: string | null; kind: 'context'; tier: 200000; context: number }
 type StretchEnd = { session: string | null; kind: 'stretch-end'; calls: number; reminders: number }
 export type Nudge = Stretch | ContextNudge | StretchEnd
 export type Notice = { text: string; nudge?: Nudge }
@@ -230,10 +230,10 @@ export type Core = {
   needsCodex(call: AgentCall): boolean
   route(call: AgentCall, now: number): Route | undefined
   lastRecord(): DecisionRecord | undefined
-  denial(route: Route, call: AgentCall, cwd: string, now: number, decided: DecisionRecord, briefFile?: string): string
+  denial(call: AgentCall, cwd: string, now: number, decided: DecisionRecord, briefFile?: string): string
   lastDecision(): string
   toolCall(tool: string, now?: number, context?: number): { text: string; nudge: Stretch } | undefined
-  observeContext(context: number | undefined): ((threshold?: number) => void) | undefined
+  observeContext(context: number | undefined): void
   endMessage(): StretchEnd | undefined
   takeNotices(now?: number, reminder?: Notice): Notice[]
   userPrompt(now?: number): Notice[]
@@ -270,8 +270,7 @@ export function createCore(config: Config, script: string, session?: string, sav
   let calls = 0
   let last = 0
   let seq = 0
-  let tiers = { sent: 0, estimating: false }
-  let contextGeneration = 0
+  let contextNoticeSent = false
   let contextNotices: Notice[] = []
   let lastDecision = 'last subagent call: none yet'
 
@@ -381,17 +380,6 @@ export function createCore(config: Config, script: string, session?: string, sav
     return row
   }
 
-  function queueContext(tier: ContextNudge['tier'], context: number, threshold?: number): void {
-    contextNotices.push({ text: contextNotice(tier, context, threshold),
-      nudge: { kind: 'context', session: session ?? null, tier, context: Math.round(context) } })
-  }
-
-  function discardContext(): void {
-    contextNotices = []
-    tiers.estimating = false
-    contextGeneration++
-  }
-
   function setLockout(resetAtMs: number | undefined): void {
     if (resetAtMs !== undefined && Number.isFinite(resetAtMs)) {
       lockoutResetAt = Math.max(lockoutResetAt ?? -Infinity, resetAtMs)
@@ -412,8 +400,8 @@ export function createCore(config: Config, script: string, session?: string, sav
       limitNotified.clear()
       limitNotices = []
       endMessage()
-      discardContext()
-      tiers = { sent: 0, estimating: false }
+      contextNotices = []
+      contextNoticeSent = false
     },
 
     setUsage(nextReading, problem, now) {
@@ -518,18 +506,17 @@ export function createCore(config: Config, script: string, session?: string, sav
 
     lastRecord: () => lastRecord,
 
-    denial(route, call, cwd, now, decided, briefFile) {
-      const { tier, reason } = route
+    denial(call, cwd, now, decided, briefFile) {
       const delimiter = briefFile === undefined ? heredocDelimiter(call.prompt, now) : undefined
       const dispatchSession = decided.session ?? undefined
       const command = dispatchCommand({
-        script, tier, dir: cwd, write: tier === 'A', worktree: call.isolation === 'worktree', session: dispatchSession,
+        script, dir: cwd, write: false, worktree: call.isolation === 'worktree', session: dispatchSession,
         codexStopPercent: config.codexStopPercent, timeoutMinutes: config.timeoutMinutes, briefFile, delimiter,
       })
       const readings = {
         u: decided.five_hour ?? undefined, F: decided.forecast ?? undefined, codexPercent: decided.codex_weekly ?? undefined,
       }
-      return denyText({ tier, reason, ...readings, command, saved: briefFile !== undefined, delimiter })
+      return denyText({ ...readings, command, saved: briefFile !== undefined, delimiter })
     },
 
     lastDecision: () => lastDecision,
@@ -537,26 +524,13 @@ export function createCore(config: Config, script: string, session?: string, sav
     observeContext(context) {
       if (context === undefined) return
       if (context < 150000) {
-        tiers = { sent: 0, estimating: false }
+        contextNoticeSent = false
         return
       }
-      if (mode === 'off' || tiers.estimating) return
-      if (context >= 300000 && tiers.sent < 300000) {
-        // Reserve the crossing before the hook waits for the local compaction estimate.
-        const crossing = tiers
-        crossing.estimating = true
-        const generation = contextGeneration
-        contextNotices = contextNotices.filter(note => note.nudge?.kind !== 'context' || note.nudge.tier !== 200000)
-        return threshold => {
-          if (generation !== contextGeneration) return
-          crossing.sent = 300000
-          crossing.estimating = false
-          queueContext(300000, context, threshold)
-        }
-      }
-      if (context >= 200000 && tiers.sent < 200000) {
-        queueContext(200000, context)
-        tiers.sent = 200000
+      if (mode !== 'off' && context >= 200000 && !contextNoticeSent) {
+        contextNoticeSent = true
+        contextNotices.push({ text: contextNotice(context),
+          nudge: { kind: 'context', session: session ?? null, tier: 200000, context: Math.round(context) } })
       }
     },
 
@@ -594,7 +568,7 @@ export function createCore(config: Config, script: string, session?: string, sav
       mode = nextMode
       background.setMode(nextMode)
       if (mode === 'off') {
-        discardContext()
+        contextNotices = []
         pendingPressure = undefined
         pendingReserve = undefined
         limitNotices = []
@@ -607,7 +581,7 @@ export function createCore(config: Config, script: string, session?: string, sav
       const age = codexAge(now)
       const input = routingInput(now)
       const cause = input.headroomProblem
-      const tiers = (['A', 'B'] as const).map(tier => {
+      const tiers = (['B', 'C'] as const).map(tier => {
         const decision = decide({ tier, ...input })
         return `tier ${tier} calls: ${decision.handOff ? 'handed to Codex' : `stay on Claude (${decision.reason})`}`
       })

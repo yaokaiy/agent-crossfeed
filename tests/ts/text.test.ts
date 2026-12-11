@@ -2,8 +2,8 @@ import { expect, test } from 'claude-code/testing'
 import * as textBuilders from '../../hooks/text'
 import { denyText, dispatchCommand, pressureNotice, reserveNotice, shellQuote, staticSection, statusLine, stretchReminder } from '../../hooks/text'
 
-const dispatch = { script: '/x/crossfeed.py', tier: 'A' as const, dir: '/tmp/a b/它', write: true, worktree: true }
-const command = "python3 -I '/x/crossfeed.py' run --tier A --kind subagent --dir '/tmp/a b/它' --write --worktree <<'CROSSFEED_BRIEF_EOF'"
+const dispatch = { script: '/x/crossfeed.py', dir: '/tmp/a b/它', write: true, worktree: true }
+const command = "python3 -I '/x/crossfeed.py' run --kind subagent --dir '/tmp/a b/它' --write --worktree <<'CROSSFEED_BRIEF_EOF'"
 
 test('shellQuote preserves empty strings, apostrophes and shell metacharacters', async () => {
   expect(shellQuote("it's")).toBe("'it'\\''s'")
@@ -13,22 +13,22 @@ test('shellQuote preserves empty strings, apostrophes and shell metacharacters',
 
 test('dispatchCommand builds the documented command and omits absent and default options', async () => {
   expect(dispatchCommand(dispatch)).toBe(command)
-  expect(dispatchCommand({ ...dispatch, tier: 'B', write: false, worktree: false, timeoutMinutes: 30 })).toBe(
-    "python3 -I '/x/crossfeed.py' run --tier B --kind subagent --dir '/tmp/a b/它' <<'CROSSFEED_BRIEF_EOF'",
+  expect(dispatchCommand({ ...dispatch, write: false, worktree: false, timeoutMinutes: 30 })).toBe(
+    "python3 -I '/x/crossfeed.py' run --kind subagent --dir '/tmp/a b/它' <<'CROSSFEED_BRIEF_EOF'",
   )
 })
 
 test('dispatchCommand quotes every variable string argument and includes overrides', async () => {
   expect(dispatchCommand({ ...dispatch, script: "/x/it's/crossfeed.py", session: 's;$(echo x)', timeoutMinutes: 5 })).toBe(
-    "python3 -I '/x/it'\\''s/crossfeed.py' run --tier A --kind subagent --dir '/tmp/a b/它' --write --worktree --session 's;$(echo x)' --timeout 5 <<'CROSSFEED_BRIEF_EOF'",
+    "python3 -I '/x/it'\\''s/crossfeed.py' run --kind subagent --dir '/tmp/a b/它' --write --worktree --session 's;$(echo x)' --timeout 5 <<'CROSSFEED_BRIEF_EOF'",
   )
   expect(dispatchCommand({ ...dispatch, session: '' }).includes("--session ''")).toBe(true)
 })
 
 test('denyText reproduces all seven fixed lines with rounded readings', async () => {
-  expect(denyText({ saved: false, tier: 'A', reason: 'has a check command', u: 61.6, F: 103.6, codexPercent: 17.2, command })).toBe([
+  expect(denyText({ saved: false, u: 61.6, F: 103.6, codexPercent: 17.2, command })).toBe([
     'crossfeed: run this on Codex instead of a Claude subagent.',
-    'Why: tier A (has a check command). Claude 5h 62%, on pace for 104%; Codex weekly 17%.',
+    'Why: Claude 5h 62%, on pace for 104%; Codex weekly 17%.',
     'Start it as a background Bash command with the brief you just wrote, unchanged, as stdin:',
     command,
     '<the brief>',
@@ -38,18 +38,18 @@ test('denyText reproduces all seven fixed lines with rounded readings', async ()
 })
 
 test('denyText independently omits missing optional readings but retains zero', async () => {
-  const input = { saved: false, tier: 'B' as const, reason: 'no check command', u: 0, command }
+  const input = { saved: false, u: 0, command }
   expect(denyText(input)).toBe([
     'crossfeed: run this on Codex instead of a Claude subagent.',
-    'Why: tier B (no check command). Claude 5h 0%.',
+    'Why: Claude 5h 0%.',
     'Start it as a background Bash command with the brief you just wrote, unchanged, as stdin:',
     command,
     '<the brief>',
     'CROSSFEED_BRIEF_EOF',
     'Add --write if the task must change files, drop it if not. Wait for the exit notification and do not poll. Check the result before you report it.',
   ].join('\n'))
-  expect(denyText({ ...input, F: 0 }).split('\n')[1]).toBe('Why: tier B (no check command). Claude 5h 0%, on pace for 0%.')
-  expect(denyText({ ...input, codexPercent: 0 }).split('\n')[1]).toBe('Why: tier B (no check command). Claude 5h 0%; Codex weekly 0%.')
+  expect(denyText({ ...input, F: 0 }).split('\n')[1]).toBe('Why: Claude 5h 0%, on pace for 0%.')
+  expect(denyText({ ...input, codexPercent: 0 }).split('\n')[1]).toBe('Why: Claude 5h 0%; Codex weekly 0%.')
 })
 
 test('staticSection reproduces the fixed copy exactly', async () => {
@@ -66,7 +66,7 @@ test('staticSection reproduces the fixed copy exactly', async () => {
     `- Start an acceptance review with \`--kind review --artifact <id>\` and check its fixes with \`run --kind review --resume <job>\`. For other follow-up work, use \`run --resume <job>\` with the new instructions.`,
     '- While a write job runs, do not edit files in its directory.',
     "- A Codex result is a claim. Check it before you report it: after a write job, read the change list and run the check as `python3 -I '/x/crossfeed.py' check <job> -- <command>`; after a read job that succeeded, verify its claims and record whether you used it as `python3 -I '/x/crossfeed.py' used <job> <yes|partly|no>`.",
-    "- Exit code 75 means Codex is out of quota or at crossfeed's stop: do the work yourself.",
+    "- Exit code 75 means Codex is out of quota or at crossfeed's stop. For a review, the review did not run. Report it as not reviewed and rerun after the printed time. Do not review it yourself. For other jobs, do the work yourself.",
     '- Exit code 127 means the codex CLI was not found: do the work yourself and tell the user.',
   ].join('\n'))
   expect(text.split('\n').length <= 13).toBe(true)
@@ -116,7 +116,7 @@ test('notices explain pressure, reserve and how to hand off a long stretch', asy
 test('all builders produce clean text without a trailing newline', async () => {
   const outputs = [
     shellQuote(''), dispatchCommand(dispatch),
-    denyText({ saved: false, tier: 'A', reason: '', u: 0, command }),
+    denyText({ saved: false, u: 0, command }),
     staticSection('/tmp/检查 naïve/crossfeed.py'),
     statusLine({ mode: 'auto', P: 0, reserve: false }),
     stretchReminder({ reasons: ['pressure'], calls: 0, u: 0, script: '' }),
@@ -133,24 +133,24 @@ const guidance = 'Add --write if the task must change files, drop it if not. Wai
 
 test('saved-brief command quotes the path and matches every option exactly', async () => {
   expect(dispatchCommand({ ...dispatch, session: 'session', timeoutMinutes: 5, briefFile: "/tmp/it's 检查.md" })).toBe(
-    "python3 -I '/x/crossfeed.py' run --tier A --kind subagent --dir '/tmp/a b/它' --write --worktree --session 'session' --timeout 5 --brief-file '/tmp/it'\\''s 检查.md'",
+    "python3 -I '/x/crossfeed.py' run --kind subagent --dir '/tmp/a b/它' --write --worktree --session 'session' --timeout 5 --brief-file '/tmp/it'\\''s 检查.md'",
   )
 })
 
 test('saved-brief refusal matches all five lines with rounded and optional readings', async () => {
-  const savedCommand = "python3 -I '/x/crossfeed.py' run --tier B --kind subagent --dir '/tmp/a b/它' --brief-file '/tmp/brief.md'"
-  expect(dispatchCommand({ ...dispatch, tier: 'B', write: false, worktree: false, briefFile: '/tmp/brief.md' })).toBe(savedCommand)
-  const input = { tier: 'B' as const, reason: 'no check command', u: 61.6, command: savedCommand, saved: true }
+  const savedCommand = "python3 -I '/x/crossfeed.py' run --kind subagent --dir '/tmp/a b/它' --brief-file '/tmp/brief.md'"
+  expect(dispatchCommand({ ...dispatch, write: false, worktree: false, briefFile: '/tmp/brief.md' })).toBe(savedCommand)
+  const input = { u: 61.6, command: savedCommand, saved: true }
   expect(denyText({ ...input, F: 103.6, codexPercent: 17.2 })).toBe([
     'crossfeed: run this on Codex instead of a Claude subagent.',
-    'Why: tier B (no check command). Claude 5h 62%, on pace for 104%; Codex weekly 17%.',
+    'Why: Claude 5h 62%, on pace for 104%; Codex weekly 17%.',
     'The brief you just wrote is saved. Start this as a background Bash command:',
     savedCommand,
     guidance,
   ].join('\n'))
   expect(denyText(input)).toBe([
     'crossfeed: run this on Codex instead of a Claude subagent.',
-    'Why: tier B (no check command). Claude 5h 62%.',
+    'Why: Claude 5h 62%.',
     'The brief you just wrote is saved. Start this as a background Bash command:',
     savedCommand,
     guidance,
@@ -161,9 +161,9 @@ test('fallback refusal uses the supplied delimiter in both command and closing l
   const delimiter = 'CROSSFEED_BRIEF_test_1'
   const fallbackCommand = command.replace('CROSSFEED_BRIEF_EOF', delimiter)
   expect(dispatchCommand({ ...dispatch, delimiter })).toBe(fallbackCommand)
-  expect(denyText({ tier: 'A', reason: 'has a check command', u: 5, command: fallbackCommand, saved: false, delimiter })).toBe([
+  expect(denyText({ u: 5, command: fallbackCommand, saved: false, delimiter })).toBe([
     'crossfeed: run this on Codex instead of a Claude subagent.',
-    'Why: tier A (has a check command). Claude 5h 5%.',
+    'Why: Claude 5h 5%.',
     'Start it as a background Bash command with the brief you just wrote, unchanged, as stdin:',
     fallbackCommand,
     '<the brief>',

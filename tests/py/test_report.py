@@ -109,10 +109,10 @@ class ReportTests(CrossfeedCase):
         self.now = datetime.datetime.now(UTC).replace(microsecond=0)
         self.stamp = self.now.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    def job(self, job_id="one", tier="A", status="done", ts=None, wall_s=365, tokens=None):
+    def job(self, job_id="one", tier="A", status="done", ts=None, wall_s=365, tokens=None, kind="task"):
         return {
             "v": 1, "type": "job", "ts": ts or self.stamp, "id": job_id,
-            "session": "session-one", "kind": "检查 naïve", "tier": tier, "dir": str(self.root),
+            "session": "session-one", "kind": kind, "tier": tier, "dir": str(self.root),
             "sandbox": "read-only", "worktree": False, "effort": "high", "model": None,
             "started": ts or self.stamp, "wall_s": wall_s, "status": status,
             "exit": {"done": 0, "failed": 1, "limit": 75, "timeout": 124, "interrupted": 130}[status],
@@ -251,7 +251,7 @@ class ReportTests(CrossfeedCase):
                 result = run_crossfeed(["report", "--json"], env=self.env)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 report = json.loads(result.stdout)
-                self.assertEqual(report["by_tier"]["A"], {"jobs": 1, "checked": 1, "passed": passed})
+                self.assertEqual(report["by_kind"]["task"], {"jobs": 1, "checked": 1, "passed": passed})
                 self.assertEqual(report["unchecked"], 0)
 
     def test_lockout_is_deduplicated(self):
@@ -294,7 +294,7 @@ class ReportTests(CrossfeedCase):
         self.assertEqual(len(load_crossfeed().read_ledger()), 1)
 
     def sample_records(self):
-        records = [self.job(str(index), tier="A" if index < 8 else "B",
+        records = [self.job(str(index), tier="A" if index < 8 else "B", kind="task" if index < 8 else "review",
                             status="done" if index < 12 else "failed" if index == 12 else "timeout")
                    for index in range(14)]
         records[-1]["tokens"]["input"] = 250000
@@ -323,6 +323,24 @@ class ReportTests(CrossfeedCase):
         ])
         return records
 
+    def test_stretch_follow_through_and_first_checks_by_kind(self):
+        def stamp(seconds):
+            return (self.now + datetime.timedelta(seconds=seconds)).isoformat()
+        records = []
+        for session, offset, resume in [("zero", 0, None), ("ten", 600, None), ("late", 601, None),
+                                        ("early", -1, None), ("resumed", 0, "prior"), (None, 0, None)]:
+            records += [dict(self.job(str(session)), kind="review", session=session,
+                             started=stamp(offset), ts=stamp(900), resume_of=resume),
+                        {"type": "nudge", "kind": "stretch", "ts": self.stamp, "session": session}]
+        records += [self.check_record("zero", "fail"), self.check_record("zero", "pass"),
+                    self.check_record("ten", "pass"),
+                    {"type": "nudge", "ts": self.stamp, "kind": "context", "tier": 300000}]
+        self.write_records(records)
+        result = run_crossfeed(["report"], env=self.env)
+        self.assertIn(b"stretch reminders followed by a fresh Codex job from the same session within 10 minutes: 2 of 6", result.stdout)
+        self.assertIn(b"review 1/2", result.stdout)
+        self.assertIn(b"context 1", result.stdout)
+
     def test_report_text(self):
         self.write_records(self.balance_records())
         result = run_crossfeed(["report"], env=self.env)
@@ -336,10 +354,14 @@ class ReportTests(CrossfeedCase):
                          "breaker stops: unavailable\n"
                          "jobs: 14 (done 12, failed 1, limit 0, timeout 1, interrupted 0); codex tokens: 2900000; median: 6m05s\n"
                          "jobs by model: Codex default 10, custom 2, gpt-6.2-astra 2\n"
-                         "launches stopped at the Codex stop: 1\n"
+                         "launches stopped at the Codex stop: task 1, subagent 0, research 0, review 0\n"
                          "nudges: balance on 1, balance off 1, stretch 2, context 0\n"
-                         "first-delivery checks: A 5/6, B 2/2; unchecked: 6\n"
-                         "read job results used: yes 0, partly 0, no 0; not rated: 12\n")
+                         "stretch reminders followed by a fresh Codex job from the same session within 10 minutes: 0 of 2\n"
+                         "first-delivery checks: task 5/6, subagent 0/0, research 0/0, review 2/2; unchecked: 6\n"
+                         "read job results used: task (yes 0, partly 0, no 0, not rated 8); "
+                         "subagent (yes 0, partly 0, no 0, not rated 0); "
+                         "research (yes 0, partly 0, no 0, not rated 0); "
+                         "review (yes 0, partly 0, no 0, not rated 4)\n")
 
     def test_report_json_and_fold(self):
         records = self.balance_records()
@@ -347,15 +369,19 @@ class ReportTests(CrossfeedCase):
         expected = {
             "lockouts": 1, "locked_s": 3120, "unknown_resets": 0, "jobs": 14,
             "by_status": {"done": 12, "failed": 1, "limit": 0, "timeout": 1, "interrupted": 0},
-            "by_tier": {"A": {"jobs": 8, "checked": 6, "passed": 5},
-                        "B": {"jobs": 6, "checked": 2, "passed": 2}},
+            "by_kind": {"task": {"jobs": 8, "checked": 6, "passed": 5},
+                        "subagent": {"jobs": 0, "checked": 0, "passed": 0},
+                        "research": {"jobs": 0, "checked": 0, "passed": 0},
+                        "review": {"jobs": 6, "checked": 2, "passed": 2}},
             "tokens": 2900000, "median_wall_s": 365.0, "unchecked": 6,
             "limit_jobs": 1, "account_week_jobs": 1, "codex_surplus_jobs": 1,
             "by_model": {"Codex default": 10, "custom": 2, "gpt-6.2-astra": 2},
-            "stops": 1, "nudges": {"balance-on": 1, "balance-off": 1, "stretch": 2, "context": 0},
+            "stops": {"task": 1, "subagent": 0, "research": 0, "review": 0}, "stretch_followed": 0,
+            "nudges": {"balance-on": 1, "balance-off": 1, "stretch": 2, "context": 0},
             "spawns": None, "breaker": None, "admissions": {},
             "decisions": {"total": 0, "ineligible": 0, "handed_off": 0, "run": 0, "stayed": 0},
-            "used": {"yes": 0, "partly": 0, "no": 0, "unrated": 12},
+            "used": {kind: {"yes": 0, "partly": 0, "no": 0, "unrated": n}
+                     for kind, n in [("task", 8), ("subagent", 0), ("research", 0), ("review", 4)]},
         }
         result = run_crossfeed(["report", "--json"], env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -380,10 +406,14 @@ class ReportTests(CrossfeedCase):
                                  "breaker stops: unavailable\n"
                                  "jobs: 0 (done 0, failed 0, limit 0, timeout 0, interrupted 0); codex tokens: 0; median: n/a\n"
                                  "jobs by model: none\n"
-                                 "launches stopped at the Codex stop: 0\n"
+                                 "launches stopped at the Codex stop: task 0, subagent 0, research 0, review 0\n"
                                  "nudges: balance on 0, balance off 0, stretch 0, context 0\n"
-                                 "first-delivery checks: A 0/0, B 0/0; unchecked: 0\n"
-                                 "read job results used: yes 0, partly 0, no 0; not rated: 0\n")
+                                 "stretch reminders followed by a fresh Codex job from the same session within 10 minutes: 0 of 0\n"
+                                 "first-delivery checks: task 0/0, subagent 0/0, research 0/0, review 0/0; unchecked: 0\n"
+                                 "read job results used: task (yes 0, partly 0, no 0, not rated 0); "
+                                 "subagent (yes 0, partly 0, no 0, not rated 0); "
+                                 "research (yes 0, partly 0, no 0, not rated 0); "
+                                 "review (yes 0, partly 0, no 0, not rated 0)\n")
 
     def test_report_counts_background_events_by_origin_and_outcome(self):
         old = (self.now - datetime.timedelta(days=8)).isoformat()
@@ -428,7 +458,7 @@ class ReportTests(CrossfeedCase):
         ])
         result = run_crossfeed(["report", "--json"], env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["used"], {"yes": 1, "partly": 1, "no": 0, "unrated": 0})
+        self.assertEqual(json.loads(result.stdout)["used"]["task"], {"yes": 1, "partly": 1, "no": 0, "unrated": 0})
 
     def test_report_decisions_and_used(self):
         old = (self.now - datetime.timedelta(days=8)).isoformat()
@@ -464,7 +494,7 @@ class ReportTests(CrossfeedCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         summary = json.loads(result.stdout)
         self.assertEqual(summary["decisions"], {"total": 6, "ineligible": 1, "handed_off": 4, "run": 1, "stayed": 1})
-        self.assertEqual(summary["used"], {"yes": 1, "partly": 1, "no": 1, "unrated": 1})
+        self.assertEqual(summary["used"]["task"], {"yes": 1, "partly": 1, "no": 1, "unrated": 1})
         result = run_crossfeed(["report"], env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.decode().splitlines()
@@ -473,8 +503,11 @@ class ReportTests(CrossfeedCase):
             "subagent calls: 6; not eligible: 1; handed to Codex: 4 (run: 1); stayed on Claude: 1",
         ])
         self.assertEqual(lines[-2:], [
-            "first-delivery checks: A 0/0, B 0/0; unchecked: 6",
-            "read job results used: yes 1, partly 1, no 1; not rated: 1",
+            "first-delivery checks: task 0/0, subagent 0/0, research 0/0, review 0/0; unchecked: 6",
+            "read job results used: task (yes 1, partly 1, no 1, not rated 1); "
+            "subagent (yes 0, partly 0, no 0, not rated 0); "
+            "research (yes 0, partly 0, no 0, not rated 0); "
+            "review (yes 0, partly 0, no 0, not rated 0)",
         ])
 
     def test_report_counts_interrupted_after_timeout(self):
@@ -504,7 +537,7 @@ class ReportTests(CrossfeedCase):
                 self.assertEqual(report["jobs"], count)
                 self.assertEqual(report["unchecked"], count)
                 self.assertEqual(report["lockouts"], 0)
-                self.assertEqual(report["stops"], 0)
+                self.assertEqual(sum(report["stops"].values()), 0)
                 self.assertEqual(report["nudges"]["stretch"], 0)
 
     def test_fold_includes_exact_cutoff_and_uses_first_ledger_check(self):
@@ -514,7 +547,7 @@ class ReportTests(CrossfeedCase):
                    self.check_record("one", "fail", ts=earlier.isoformat()), self.check_record("one", "pass")]
         report = load_crossfeed().fold(records, since)
         self.assertEqual(report["jobs"], 1)
-        self.assertEqual(report["by_tier"]["A"], {"jobs": 1, "checked": 1, "passed": 0})
+        self.assertEqual(report["by_kind"]["task"], {"jobs": 1, "checked": 1, "passed": 0})
 
     def test_locked_time_never_negative(self):
         records = [{"type": "lockout", "ts": self.stamp,

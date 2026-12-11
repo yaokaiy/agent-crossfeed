@@ -126,7 +126,7 @@ def execute():
         print("Not logged in: run codex login", file=sys.stderr)
         return 1
     if mode == "limit":
-        reply({"type": "turn.failed", "error": {"message": "You’ve hit your usage limit. Try again later."}})
+        reply({"type": "turn.failed", "error": {"message": "You've hit your usage limit. Try again later."}})
         return 1
     if mode in ("recoverable", "recoverable-noresult"):
         reply({"type": "error", "message": "stream disconnected\nreconnecting"})

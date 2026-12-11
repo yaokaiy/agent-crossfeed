@@ -99,7 +99,7 @@ class DecisionTests(CrossfeedCase):
         self.usage("Current session: 100% used", "Current week (Opus): 100% used · resets soon")
         answer = self.decide(movable=True, model="opus", effort="max")
         self.assertEqual((answer["action"], answer["provider"], answer["model"], answer["effort"], answer["until"]),
-                         ("route", "codex", "gpt-6.2-sol", "high", None))
+                         ("route", "codex", "gpt-6.2-astra", "high", None))
         answer = self.decide(movable=True, brief="investigate", stakes="important")
         self.assertEqual((answer["tier"], answer["model"], answer["effort"]), ("B", "gpt-6.2-astra", "xhigh"))
 
@@ -146,7 +146,7 @@ class DecisionTests(CrossfeedCase):
                 self.assertEqual((answer["model"], answer["effort"]), expected)
 
     def test_codex_table_judges_tier_b_and_c_without_a_kind(self):
-        for brief, expected in [("implement with pytest", ("A", "gpt-6.2-sol")), ("investigate", ("B", "gpt-6.2-astra")),
+        for brief, expected in [("implement with pytest", ("B", "gpt-6.2-astra")), ("investigate", ("B", "gpt-6.2-astra")),
                                 ("design the layout", ("C", "gpt-6.2-astra"))]:
             with self.subTest(brief=brief):
                 answer = self.decide(provider="codex", brief=brief)
@@ -393,7 +393,7 @@ class DecisionTests(CrossfeedCase):
         self.assertEqual({k: v for k, v in row.items() if k not in ("v", "ts")},
                          {"type": "admission", "host": "orca", "session": "worker-1", "planned": "claude",
                           "movable": True, "background": True, "until": None,
-                          "action": "route", "provider": "codex", "model": answer["model"], "tier": "A",
+                          "action": "route", "provider": "codex", "model": answer["model"], "tier": "B",
                           "reason": answer["reason"], "codex_g": 1, "codex_weekly": 0, "five_hour": 10,
                           "seven_day": 20, "bucket_state": "ok"})
         self.decide()

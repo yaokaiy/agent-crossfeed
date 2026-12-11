@@ -115,7 +115,7 @@ function codexCases() {
 }
 
 function decisionCases() {
-  for (const tier of ['A', 'B', 'C']) {
+  for (const tier of ['B', 'C']) {
     for (const mode of ['off', 'auto']) {
       for (const g of [0, 0.000001, 0.5, 1]) {
         const input = { tier, g, mode }

@@ -207,8 +207,8 @@ test('headroom takes the minimum across windows and treats six hours as short', 
   expect(knownHeadroom({ windows: [{ minutes: 361, usedPercent: 80 }], limitReached: false, readAt: BASE }, DEFAULTS, BASE)).toBe(0.25)
 })
 
-test('positive headroom routes A and B', async () => {
-  for (const tier of ['A', 'B', 'C'] as Tier[]) {
+test('positive headroom routes tier B', async () => {
+  for (const tier of ['B', 'C'] as Tier[]) {
     for (const g of [0, 0.001, 0.49, 1]) {
       expect(decide({ tier, g, mode: 'auto' }).handOff).toBe(g > 0 && tier !== 'C')
       expect(decide({ tier, g, mode: 'off' }).handOff).toBe(false)
@@ -235,7 +235,7 @@ test('headroom is exactly one half when the margin is half the taper', async () 
   // A stop of 80 with 96% of the week left is 80.8; the taper is 19.6 and 71% used leaves 9.8 points.
   const codex = weekly(71, 6.72)
   expect(knownHeadroom(codex, { ...DEFAULTS, codexStopPercent: 80 }, BASE)).toBe(0.5)
-  expect(decide({ tier: 'A', g: knownHeadroom(codex, { ...DEFAULTS, codexStopPercent: 80 }, BASE)!, mode: 'auto' }).handOff).toBe(true)
+  expect(decide({ tier: 'B', g: knownHeadroom(codex, { ...DEFAULTS, codexStopPercent: 80 }, BASE)!, mode: 'auto' }).handOff).toBe(true)
 })
 
 test('the long-window stop rises from the configured stop to 100 at the reset', async () => {
