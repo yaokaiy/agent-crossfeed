@@ -1682,8 +1682,7 @@ def _reject_json_constant(constant):
     raise ValueError("invalid JSON constant: {}".format(constant))
 
 
-def _admission_request(raw):
-    data = json.loads(raw.decode("utf-8-sig"), parse_constant=_reject_json_constant)
+def _admission_request(data):
     if not isinstance(data, dict) or type(data.get("contract")) is not int or data["contract"] != 1:
         raise ValueError("expected an object with contract 1")
     if not isinstance(data.get("host"), str) or not 1 <= len(data["host"]) <= 64:
@@ -1847,17 +1846,11 @@ def _admit(request):
     return answer
 
 
-def _decide(args):
+def _admission_decision(data):
     try:
-        raw = sys.stdin.buffer.read()
-    except (AttributeError, OSError, ValueError):
-        print(json.dumps({"contract": 1, "error": "could not read stdin"}))
-        return 2
-    try:
-        request = _admission_request(raw)
+        request = _admission_request(data)
     except (ValueError, RecursionError) as error:
-        print(json.dumps({"contract": 1, "error": str(error)}))
-        return 0
+        return {"contract": 1, "error": str(error)}
     answer = _admit(request)
     claude, codex = answer["claude"], answer["codex"]
     try:
@@ -1870,7 +1863,226 @@ def _decide(args):
                        "bucket_state": (claude["modelBucket"] or {}).get("state")})
     except (OSError, UnicodeError):
         pass  # A host can still use its answer when recording fails.
+    return answer
+
+
+def _decide(args):
+    try:
+        raw = sys.stdin.buffer.read()
+    except (AttributeError, OSError, ValueError):
+        print(json.dumps({"contract": 1, "error": "could not read stdin"}))
+        return 2
+    try:
+        data = json.loads(raw.decode("utf-8-sig"), parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError) as error:
+        answer = {"contract": 1, "error": str(error)}
+    else:
+        answer = _admission_decision(data)
     print(json.dumps(answer))
+    return 0
+
+
+# Orca ddffbfd: args.ts and orchestration-worker-specs.ts. Keep only flags
+# eligible for a decision here; a forbidden or unfamiliar flag passes through.
+ORCA_SWITCHES = {"full", "json", "keep-open"}
+ORCA_VALUES = {
+    "environment", "task", "spec", "spec-file", "task-title", "deps", "parent", "worktree",
+    "name", "base-branch", "display-name", "comment", "setup", "agent", "model", "effort",
+    "timeout-ms", "from", "item", "for",
+}
+
+
+def _orca_start(args):
+    """Recognize the supported command and remember exactly which tokens set its agent."""
+    path, flags, agent_indices = [], {}, set()
+    i = 0
+    while i < len(args):
+        start = i
+        token = args[i]
+        i += 1
+        if not token.startswith("--"):
+            path.append(token)
+            continue
+        name, equals, value = token[2:].partition("=")
+        if name in ORCA_SWITCHES and not equals:
+            continue
+        if name not in ORCA_VALUES:
+            return None
+        if not equals:
+            if i == len(args) or args[i].startswith("--"):
+                return None
+            value = args[i]
+            i += 1
+        if not value:
+            return None
+        flags[name] = value
+        if name == "agent":
+            agent_indices.update(range(start, i))
+    if (path != ["orchestration", "worker-start"] or flags.get("environment") != "local"
+            or flags.get("agent") not in ("claude", "codex")
+            or flags.get("worktree") not in (None, "current", "new-child")
+            or len(flags.keys() & {"spec", "spec-file", "task"}) != 1
+            or ("effort" in flags and "model" not in flags)):
+        return None
+    return flags, agent_indices
+
+
+def _orca_lookup(executable, *args):
+    result = subprocess.run([executable, *args], stdin=subprocess.DEVNULL, capture_output=True,
+                            timeout=60, check=True)
+    return json.loads(result.stdout.decode("utf-8"), parse_constant=_reject_json_constant)["result"]
+
+
+def _orca_brief(executable, flags):
+    if "spec" in flags:
+        return flags["spec"], None
+    if "spec-file" in flags:
+        if flags["spec-file"] == "-":
+            return None, None
+        path = flags["spec-file"] if os.path.isabs(flags["spec-file"]) else os.path.abspath(os.path.join(os.environ.get("ORCA_CLI_CWD") or ".", flags["spec-file"]))
+        # Check the opened file. A FIFO at this path must not wait for a writer.
+        with open(path, "rb", opener=lambda p, f: os.open(p, f | os.O_NONBLOCK | os.O_NOCTTY)) as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return None, None
+            raw = stream.read()
+        if raw.startswith((b"\xff\xfe\0\0", b"\0\0\xfe\xff")):
+            return None, None
+        encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+        return raw.decode(encoding), None
+    caller = ["--from", flags["from"]] if "from" in flags else []
+    result = _orca_lookup(executable, "orchestration", "task-list", "--environment", "local",
+                          "--full", "--json", *caller)
+    run = result["runId"]
+    if not isinstance(run, str) or not run.strip() or not isinstance(result["tasks"], list):
+        return None, None
+    matches = [task for task in result["tasks"] if task["id"] == flags["task"]]
+    if len(matches) != 1 or matches[0].get("spec_truncated"):
+        return None, None
+    return matches[0]["spec"], run
+
+
+def _orca_output(stream, line=None):
+    """Report whether the requested write and flush succeeded."""
+    if stream is None:  # Python started with this descriptor closed.
+        return line is None
+    try:
+        if line is not None:
+            stream.write(line + "\n")
+        stream.flush()
+    except Exception:
+        return False
+    return True
+
+
+def _orca_finish(status):
+    flushed = [_orca_output(stream) for stream in (sys.stdout, sys.stderr)]
+    if not all(flushed):
+        # Python retries buffered writes at shutdown and can replace the status with 120.
+        os._exit(status)
+    return status
+
+
+def _orca_plan(argv, movable):
+    executable, *args = argv
+    start = _orca_start(args)
+    if start is None or (sys.platform == "linux" and os.path.exists("/proc/sys/fs/binfmt_misc/WSLInterop")) or any(os.environ.get(key, "").strip() for key in
+                            ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "WSL_DISTRO_NAME", "WSL_INTEROP",
+                             "CODEX_HOME", "CLAUDE_CONFIG_DIR")):
+        return argv
+    accounts = _orca_lookup(executable, "account", "list", "--json")
+    if any(accounts[p]["accounts"] != [] for p in ("claude", "codex")):
+        return argv
+    flags, agent_indices = start
+    brief, run = _orca_brief(executable, flags)
+    if not isinstance(brief, str) or not brief.strip():
+        return argv
+    agent = flags["agent"]
+    answer = _admission_decision({
+        "contract": 1, "host": "orca", "session": os.environ.get("ORCA_TERMINAL_HANDLE") or None,
+        "provider": agent, "model": flags.get("model"), "effort": flags.get("effort"),
+        "movable": movable and "model" not in flags and "effort" not in flags,
+        "background": True, "description": flags.get("task-title", ""), "brief": brief,
+        "kind": None, "stakes": "routine", "claudeFallbackModel": None,
+    })
+    if "error" in answer:
+        _orca_output(sys.stderr, "crossfeed: no decision ({}); starting as written".format(answer["error"]))
+    elif answer["action"] == "route":
+        provider = answer["provider"]
+        message = "crossfeed: selected {} instead of {}: {}".format(provider, agent, answer["reason"])
+        if not _orca_output(sys.stderr, message):
+            return argv
+        return [executable, *(arg for i, arg in enumerate(args) if i not in agent_indices), "--agent=" + provider]
+    elif answer["action"] == "defer":
+        until = answer["until"]
+        local = None
+        if until is not None:
+            with contextlib.suppress(Exception):
+                local = datetime.datetime.fromtimestamp(until / 1000, datetime.timezone.utc).astimezone().isoformat()
+        _orca_output(sys.stdout, json.dumps({"crossfeed": "not_started", "provider": answer["provider"], "until": until,
+                                             "untilLocal": local, "reason": answer["reason"], "task": flags.get("task"), "run": run}))
+        retry = "retry after " + local if local else "no retry time known"
+        _orca_output(sys.stderr, "crossfeed: worker deferred: {} ({})".format(answer["reason"], retry))
+        return None
+    return argv
+
+
+def _orca(args):
+    if args.orca_command[:1] != ["--"] or len(args.orca_command) < 2:
+        _orca_output(sys.stderr, "crossfeed: orca requires -- <ORCA> [args ...]")
+        return _orca_finish(2)
+    argv = args.orca_command[1:]
+    try:
+        selected = _orca_plan(argv, args.movable)
+    except Exception:
+        selected = argv  # Fail open only before exec. Never retry a start.
+    if selected is None:
+        return _orca_finish(75)
+    for stream in (sys.stdout, sys.stderr):
+        _orca_output(stream)
+    previous = signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    try:
+        return os.execvp(selected[0], selected)
+    except (OSError, ValueError) as error:
+        status = 127 if isinstance(error, FileNotFoundError) else 126
+        message = "crossfeed: could not execute Orca: {}".format(error)
+    finally:
+        # On exec failure Python still owns the diagnostic, even on a broken pipe.
+        signal.signal(signal.SIGPIPE, previous)
+    _orca_output(sys.stderr, message)
+    return _orca_finish(status)
+
+
+def _orca_skill(args):
+    dispatcher = shlex.quote(os.path.realpath(__file__))
+    print(f"""---
+name: crossfeed-orca
+description: Load whenever you start an Orca worker, including single starts, parallel groups, task DAGs and retries.
+---
+
+# Start Orca workers through crossfeed
+
+Put this prefix in front of every `worker-start`. Keep grouped starts in one
+shell command and prefix each start individually.
+
+    python3 -I {dispatcher} orca [--movable] -- ORCA orchestration worker-start <the same arguments>
+
+Use the ORCA executable and arguments from the orchestration guide. Crossfeed
+passes through starts it cannot decide.
+
+- If the user named neither an agent nor a model for this work, add `--movable`. Otherwise omit it.
+  If crossfeed selects the other agent, the worker uses that
+  agent's default model.
+- If stderr says `crossfeed: selected <agent> instead of <agent>`, report
+  the change to the user.
+- A defer requires both exit 75 and a stdout line with
+  `{{"crossfeed": "not_started", ...}}`. For every other outcome follow Orca's
+  guide. For a defer, never run the plain command. Read every other group
+  receipt and check `worker-list` for missing receipts. Tell the user which
+  tasks did not start, why, and the retry time if known.
+- Wait until `untilLocal`. On a later wake, repeat that one prefixed command only for a start with a task ID that still shows in `task-list --environment local --ready` without `--run`. For a start without a task ID, or if no retry time is known, report the hold and wait for the user. Do not poll.
+- Only if the prefix never ran (python3 was missing or Python could not open
+  the dispatcher file), run the plain command. Tell the user the dispatcher
+  is missing and the skill should be regenerated with `orca-skill`.""")
     return 0
 
 
@@ -2448,6 +2660,11 @@ def main(argv) -> int:
     parser.add_argument("--version", action="version", version="crossfeed " + VERSION)
     subcommands = parser.add_subparsers(dest="command", required=True)
     subcommands.add_parser("decide").set_defaults(handler=_decide)
+    orca = subcommands.add_parser("orca", allow_abbrev=False, add_help=False)
+    orca.add_argument("--movable", action="store_true")
+    orca.add_argument("orca_command", nargs=argparse.REMAINDER)
+    orca.set_defaults(handler=_orca)
+    subcommands.add_parser("orca-skill").set_defaults(handler=_orca_skill)
     usage = subcommands.add_parser("claude-usage")
     usage.add_argument("--fresh", action="store_true")
     usage.add_argument("--timeout", type=float, default=20.0, metavar="SECONDS")
