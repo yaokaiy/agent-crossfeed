@@ -1,6 +1,6 @@
 {
   "name": "agent-crossfeed",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Routes eligible Claude Code subagent calls to Codex while Codex has headroom. Tracks Claude usage and protects background work near the five-hour limit.",
   "author": {
     "name": "yaokaiy"

@@ -132,7 +132,7 @@ See the [Orca reference](docs/reference.md#orca-workers) for supported starts, d
 
 ## Status and limits
 
-Version 0.6.0 is an early release.
+Version 0.7.0 is an early release.
 
 - Hand-offs aim to make lockouts rarer and later. A before and after count
   is not in yet (see [Measured so far](docs/how-it-works.md#measured-so-far)), and what the
