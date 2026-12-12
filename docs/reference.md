@@ -272,7 +272,10 @@ Regenerate the skill after moving or updating the dispatcher.
 
 The skill tells the coordinator to report agent changes and deferred tasks.
 After a group start it reads the other receipts and checks `worker-list` for
-missing ones. On a later wake after the retry time, it repeats just the
+missing ones. After a defer it ends its turn instead of waiting inside it.
+For a task start with a known retry time, if the host keeps timers running after
+the turn ends, it sets one background timer for the retry time unless a wake is
+already scheduled for that same time. On a later wake after the retry time, it repeats just the
 deferred command, with its prefix, if the task is still listed by
 `orchestration task-list --environment local --ready` without `--run`.
 For a spec-only start or an unknown retry time it waits for the user.

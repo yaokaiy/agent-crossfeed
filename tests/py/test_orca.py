@@ -411,10 +411,13 @@ class OrcaTests(CrossfeedCase):
         self.assertIn("python3 -I " + shlex.quote(str(dispatcher.resolve())) + " orca [--movable] -- ORCA", skill)
         wording = " ".join(skill.split())
         self.assertIn("If the user named neither an agent nor a model for this work, add `--movable`. Otherwise omit it.", wording)
-        self.assertIn("- Wait until `untilLocal`. On a later wake, repeat that one prefixed command only for a start "
-                      "with a task ID that still shows in `task-list --environment local --ready` without `--run`. "
-                      "For a start without a task ID, or if no retry time is known, report the hold and wait for "
-                      "the user. Do not poll.", skill.splitlines())
+        self.assertIn("- Do not restart before `untilLocal`, and do not sleep, wait or poll inside your turn: "
+                      "report and end it. For a start with a task ID and a known `untilLocal`, if your host keeps "
+                      "timers running after your turn ends and no wake is already scheduled for that time, set one "
+                      "background timer to wake you at `untilLocal`. On a later "
+                      "wake after `untilLocal`, repeat that one prefixed command only if the task still shows in "
+                      "`task-list --environment local --ready` without `--run`. For a start without a task ID, or "
+                      "if no retry time is known, report the hold and wait for the user.", skill.splitlines())
         for term in ("worker-list", "not_started", "exit 75",
                      "default model", "crossfeed: selected", "orca-skill"):
             self.assertIn(term, skill)
