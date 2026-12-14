@@ -376,6 +376,7 @@ class ReportTests(CrossfeedCase):
             "tokens": 2900000, "median_wall_s": 365.0, "unchecked": 6,
             "limit_jobs": 1, "account_week_jobs": 1, "codex_surplus_jobs": 1,
             "by_model": {"Codex default": 10, "custom": 2, "gpt-6.2-astra": 2},
+            "model_auto_since": {},
             "stops": {"task": 1, "subagent": 0, "research": 0, "review": 0}, "stretch_followed": 0,
             "nudges": {"balance-on": 1, "balance-off": 1, "stretch": 2, "context": 0},
             "spawns": None, "breaker": None, "admissions": {},

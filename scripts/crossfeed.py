@@ -556,12 +556,48 @@ def _send_rpc(stdin, message):
     stdin.flush()
 
 
-def _app_server_quota(codex_bin, timeout_s):
+class _ModelList:
+    """Optional second reading from the quota session. Publish only complete lists."""
+
+    def __init__(self):
+        self.hidden = None
+        self.error = None
+
+    def read(self, child, selector):
+        messages = _rpc_messages(child.stdout, selector, time.monotonic() + 5)
+        params = {"includeHidden": True}
+        hidden = {}
+        try:
+            for request_id in range(3, 13):
+                _send_rpc(child.stdin, {"id": request_id, "method": "model/list", "params": params})
+                page = _rpc_result(messages, request_id)
+                if not isinstance(page.get("data"), list):
+                    raise ValueError("invalid model/list data")
+                for entry in page["data"]:
+                    if (not isinstance(entry, dict) or not isinstance(entry.get("model"), str)
+                            or not isinstance(entry.get("hidden"), bool)):
+                        raise ValueError("invalid model/list entry")
+                    hidden.setdefault(entry["model"], entry["hidden"])
+                cursor = page.get("nextCursor", object())
+                if cursor is None:
+                    if not hidden:
+                        raise ValueError("empty model/list")
+                    self.hidden = hidden
+                    return
+                if not isinstance(cursor, str):
+                    raise ValueError("invalid model/list cursor")
+                params["cursor"] = cursor
+            raise ValueError("model/list exceeded 10 pages")
+        except (OSError, ValueError, RecursionError) as error:
+            self.error = " ".join(str(error).split())[:300]
+
+
+def _app_server_quota(codex_bin, timeout_s, models=None, cwd=None):
     deadline = time.monotonic() + timeout_s
     # A file avoids deadlocking on a full stderr pipe while waiting for stdout.
     with tempfile.TemporaryFile() as stderr:
         child = subprocess.Popen(
-            [codex_bin, "app-server"], stdin=subprocess.PIPE,
+            [codex_bin, "app-server"], cwd=cwd, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=stderr, env=_codex_environment(codex_bin),
         )
         try:
@@ -575,7 +611,15 @@ def _app_server_quota(codex_bin, timeout_s):
                 _rpc_result(messages, 1)
                 _send_rpc(child.stdin, {"method": "initialized", "params": {}})
                 _send_rpc(child.stdin, {"id": 2, "method": "account/rateLimits/read"})
-                result = _rpc_result(messages, 2)
+                try:
+                    result = _rpc_result(messages, 2)
+                except ValueError:
+                    # A quota RPC error can still leave a working model/list.
+                    if models is not None:
+                        models.read(child, selector)
+                    raise
+                if models is not None:
+                    models.read(child, selector)
                 return _quota_result("app-server", result.get("rateLimits"), 0)
         except (OSError, ValueError) as error:
             stderr.seek(0, os.SEEK_END)
@@ -591,7 +635,8 @@ def _app_server_quota(codex_bin, timeout_s):
                     child.kill()
                     child.wait()
             finally:
-                child.stdin.close()
+                with contextlib.suppress(BrokenPipeError):
+                    child.stdin.close()
                 child.stdout.close()
 
 
@@ -658,13 +703,15 @@ def _log_quota():
     raise ValueError("no usable rate_limits in the newest 8 session logs")
 
 
-def read_quota(codex_bin: Optional[str] = None, timeout_s: float = 10.0) -> dict:
+def read_quota(codex_bin: Optional[str] = None, timeout_s: float = 10.0, *, models=None, cwd=None) -> dict:
     try:
         if not _finite_number(timeout_s) or timeout_s <= 0:
             raise ValueError("timeout must be a positive finite number")
-        return _app_server_quota(resolve_codex(codex_bin), timeout_s)
+        return _app_server_quota(resolve_codex(codex_bin), timeout_s, models, cwd=cwd)
     except (OSError, ValueError) as error:
         app_error = " ".join("codex app-server: {}".format(error).split())[:300]
+        if models is not None and models.hidden is None and models.error is None:
+            models.error = app_error
     try:
         reading = _log_quota()
         reading["app_server_error"] = app_error
@@ -1082,33 +1129,72 @@ def changes(before: dict, after: dict) -> dict:
     }
 
 
-def _fresh_model(args):
+def _prepare_model(args):
     judge = args.kind in ("review", "research", "subagent")
-    premium = judge or args.stakes == "important"
-    variable = "CROSSFEED_JUDGMENT_MODEL" if premium else "CROSSFEED_EXECUTION_MODEL"
-    explicit = args.model is not None
-    if not explicit:
-        args.model = os.environ.get(variable, "gpt-6.2-astra" if premium else "gpt-6.2-sol")
-    if not args.model.strip():
-        raise ValueError("empty model: set {} or pass --model with a slug".format(variable))
-    args.model_source = "flag" if explicit else "table"
-    hint = "set {} to a listed slug".format(variable)
-    if explicit:
-        hint += " and omit --model, or pass a listed --model"
-    try:
-        with (_codex_home() / "models_cache.json").open(encoding="utf-8-sig") as stream:
-            cache = json.load(stream, parse_constant=_reject_json_constant)
-    except OSError:
-        if not explicit:
-            args.model_source = "table-unverified"
-    except (ValueError, RecursionError):
-        raise ValueError("invalid models_cache.json: refresh the cache and " + hint) from None
+    args.family = "astra" if judge or args.stakes == "important" else "sol"
+    args.slot = "judgment" if args.family == "astra" else "execution"
+    args.model_variable = "CROSSFEED_{}_MODEL".format(args.slot.upper())
+    if args.model is None:
+        args.model = os.environ.get(args.model_variable)
+        args.model_source = "env"
     else:
-        models = cache.get("models") if isinstance(cache, dict) else None
-        if not isinstance(models, list) or not any(isinstance(m, dict) and m.get("slug") == args.model for m in models):
-            raise ValueError("model {} is absent from models_cache.json: {}".format(args.model, hint))
+        args.model_source = "flag"
+    if args.model is not None and not args.model.strip():
+        raise ValueError("empty model: set {} or pass --model with a slug".format(args.model_variable))
     if args.effort is None:
         args.effort = "xhigh" if judge and args.stakes == "important" else "high"
+
+
+def _model_version(model, family):
+    if isinstance(model, str):
+        match = re.fullmatch(r"gpt-(\d+(?:\.\d+)*)-(astra|sol)", model, re.ASCII)
+        if match and match[2] == family:
+            return tuple((len(p.lstrip("0")), p.lstrip("0")) for p in match[1].split("."))
+    return ()
+
+
+def _last_model(family):
+    try:
+        records = read_ledger()
+    except (OSError, ValueError, RecursionError):
+        return None
+    for row in reversed(records):
+        if (isinstance(row, dict) and row.get("type") == "job" and row.get("resume_of") is None
+                and row.get("model_source") in ("auto", "last", "table", "table-unverified")
+                and _model_version(row.get("model"), family)):
+            return row["model"]
+    return None
+
+
+def _resolve_model(args, models, *, notice=False):
+    if args.model is not None:
+        if models.hidden is not None and args.model not in models.hidden:
+            raise ValueError("model {} is not listed by the Codex CLI: set {} to a listed slug".format(
+                args.model, args.model_variable))
+        return
+
+    if models.hidden is None:
+        previous = _last_model(args.family)
+        args.model = previous or "gpt-6.2-" + args.family
+        args.model_source = "last" if previous else "table-unverified"
+        if notice:
+            print("crossfeed: the Codex CLI model list is unavailable ({}); using {}.".format(
+                models.error, args.model), file=sys.stderr)
+        return
+
+    visible = [model for model, hidden in models.hidden.items() if not hidden]
+    versions = {model: _model_version(model, args.family) for model in visible}
+    newest = max(versions, key=versions.get, default=None)
+    if newest is None or not versions[newest]:
+        raise ValueError("the Codex CLI lists no {} model (listed: {}); set {} to one of them".format(
+            args.family.title(), ", ".join(visible), args.model_variable))
+    args.model = newest
+    args.model_source = "auto"
+    if notice:
+        previous = _last_model(args.family)
+        if previous and previous != newest:
+            print("crossfeed: {} model is now {} (was {}), the newest {} the Codex CLI lists".format(
+                args.slot, newest, previous, args.family.title()), file=sys.stderr)
 
 
 def _validate_artifact(artifact):
@@ -1240,7 +1326,7 @@ def _prepare_run(args):
             args.review_root = _review_root(records, args.resume, args.artifact)
     else:
         args.stakes = args.stakes or "routine"
-        _fresh_model(args)
+        _prepare_model(args)
     args.dir = str(Path(args.dir).resolve())
     if not Path(args.dir).is_dir():
         raise ValueError("directory does not exist: {}".format(args.dir))
@@ -1673,11 +1759,14 @@ def _run(args) -> int:
     # the job's own setup and bookkeeping, is a non-start.
     launch = {"started": False}
     try:
-        quota = read_quota()
+        models = _ModelList() if args.resume is None else None
+        quota = read_quota(models=models, cwd=args.dir)
         now = datetime.datetime.now(datetime.timezone.utc)
         refusal = _launch_stopped(args, quota, now.timestamp())
         if refusal is not None:
             return not_started(75, *refusal)
+        if models is not None:
+            _resolve_model(args, models, notice=not args.json)
         with _job_interrupts() as interrupted:
             job_dir = _allocate_run(args, now)
             return _run_allocated_job(args, job_dir, now, brief, role, resume_thread, interrupted, launch)
@@ -1813,17 +1902,19 @@ def _claude_admission(envelope, model, background, shed, now):
     return {"fiveHour": five, "sevenDay": seven, "modelBucket": view}, blocks
 
 
-def _admission_model(request, model=None, effort=None):
+def _admission_model(request, models, model=None, effort=None):
     args = argparse.Namespace(kind=request["kind"] or "subagent", stakes=request["stakes"],
                               model=model, effort=effort)
-    _fresh_model(args)
-    return args.model, args.effort
+    _prepare_model(args)
+    _resolve_model(args, models)
+    return args.model, args.effort, args.model_source
 
 
 def _admit(request):
     # Read Codex last so its age and guard use the same clock, even after a cold Claude probe.
     envelope, _ = _read_usage_envelope(for_admission=True)
-    quota = read_quota()
+    models = _ModelList()
+    quota = read_quota(models=models)
     probe_time = time.time()
     codex, codex_retry = _codex_admission(quota, request["codexStopPercent"], probe_time)
     planned = request["provider"]
@@ -1844,28 +1935,29 @@ def _admit(request):
         eager = movable and _hand_off(tier, codex["g"], "auto")
         if eager or (movable and tier != "C" and blocks and not codex["stopped"]):
             try:
-                model, effort = _admission_model(request)
+                model, effort, source = _admission_model(request, models)
             except ValueError as error:
                 reason = ". ".join(part for part in (reason, str(error)) if part)
             else:
                 answer.update(action="route", provider="codex", model=model, effort=effort,
                               reason="Codex has headroom" if eager else reason + "; Codex is not stopped")
-                return answer
+                return answer, source
         if not blocks:
             if reason:
                 answer["reason"] = reason
-            return answer
+            return answer, None
     elif codex["stopped"]:
         reason = codex["stopReason"]
         if movable and not blocks:
             answer.update(action="route", provider="claude", model=fallback, effort=None, reason=reason)
-            return answer
+            return answer, None
     else:
         try:
-            answer["model"], answer["effort"] = _admission_model(request, model, effort)
+            answer["model"], answer["effort"], source = _admission_model(request, models, model, effort)
+            return answer, source
         except ValueError as error:
             answer["reason"] = str(error)
-        return answer
+        return answer, None
 
     retries = []
     if planned == "claude" or movable:
@@ -1873,7 +1965,7 @@ def _admit(request):
     if planned == "codex" or (movable and tier == "B"):
         retries.append(codex_retry)
     answer.update(action="defer", reason=reason, until=min((t for t in retries if t is not None), default=None))
-    return answer
+    return answer, None
 
 
 def _admission_decision(data):
@@ -1881,13 +1973,14 @@ def _admission_decision(data):
         request = _admission_request(data)
     except (ValueError, RecursionError) as error:
         return {"contract": 1, "error": str(error)}
-    answer = _admit(request)
+    answer, source = _admit(request)
     claude, codex = answer["claude"], answer["codex"]
     try:
         append_ledger({"type": "admission", "host": request["host"], "session": request["session"],
                        "planned": request["provider"], "movable": request["movable"], "background": request["background"],
                        "action": answer["action"], "provider": answer["provider"], "until": answer["until"],
-                       "model": answer["model"], "tier": answer["tier"], "reason": answer["reason"],
+                       "model": answer["model"], "model_source": source,
+                       "tier": answer["tier"], "reason": answer["reason"],
                        "codex_g": codex["g"], "codex_weekly": codex["weeklyPercent"],
                        "five_hour": claude["fiveHour"].get("percentUsed"), "seven_day": claude["sevenDay"].get("percentUsed"),
                        "bucket_state": (claude["modelBucket"] or {}).get("state")})
@@ -2578,16 +2671,23 @@ def fold(records: list, since: datetime.datetime) -> dict:
     }
     checks = _first_checks(records)
     briefs, uses = _report_links(records)
+    auto_since = {}
     walls = []
     reminders = []
     starts = {}
     for record in records:
         if not isinstance(record, dict):
             continue
+        kind = record.get("type")
+        if kind == "job" and record.get("resume_of") is None and record.get("model_source") == "auto":
+            model = record.get("model")
+            started = _parse_timestamp(record.get("started"))
+            if isinstance(model, str) and started is not None:
+                date = started.astimezone(datetime.timezone.utc).date().isoformat()
+                auto_since[model] = min(date, auto_since.get(model, date))
         timestamp = _parse_timestamp(record.get("ts"))
         if timestamp is None:
             continue
-        kind = record.get("type")
         if kind in ("spawn", "breaker", "wake"):
             row = _background_record(record)
             if row is None and not _legacy_background_evidence(record):
@@ -2634,6 +2734,7 @@ def fold(records: list, since: datetime.datetime) -> dict:
             if record["status"] == "done" and not _job_writes(record):
                 ratings = summary["used"].setdefault(_job_kind(record), dict.fromkeys((*USE_VERDICTS, "unrated"), 0))
                 ratings[uses.get(record["id"], "unrated")] += 1
+    summary["model_auto_since"] = {m: auto_since[m] for m in summary["by_model"] if m in auto_since}
     for times in starts.values():
         times.sort()
     for session, reminder in reminders:
@@ -2655,7 +2756,9 @@ def _report_text(summary, days):
         wall_minutes, seconds = divmod(int(median), 60)
         median_text = "{}m{:02d}s".format(wall_minutes, seconds)
     statuses = summary["by_status"]
-    models = ", ".join("{} {}".format(model, count) for model, count in sorted(summary["by_model"].items()))
+    dates = summary["model_auto_since"]
+    models = ", ".join("{} {}".format(model, count) + (" (auto since {})".format(dates[model]) if model in dates else "")
+                       for model, count in sorted(summary["by_model"].items()))
     checks = ", ".join("{} {}/{}".format(kind, counts["passed"], counts["checked"])
                        for kind, counts in summary["by_kind"].items())
     ratings = "; ".join("{} (yes {yes}, partly {partly}, no {no}, not rated {unrated})".format(kind, **counts)

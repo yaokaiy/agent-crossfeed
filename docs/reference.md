@@ -81,19 +81,34 @@ says the work matters, the result will be published, or the work is hard to undo
 
 | Role | Routine | Important |
 | --- | --- | --- |
-| Execute (task, custom kinds) | gpt-6.2-sol, high | gpt-6.2-astra, high |
-| Judge (review, research, subagent) | gpt-6.2-astra, high | gpt-6.2-astra, xhigh |
+| Execute (task, custom kinds) | Sol, high | Astra, high |
+| Judge (review, research, subagent) | Astra, high | Astra, xhigh |
 
-`CROSSFEED_EXECUTION_MODEL` replaces the Sol slug in the table.
-`CROSSFEED_JUDGMENT_MODEL` replaces the Astra slug wherever it appears.
-Explicit `--model` and `--effort` override their respective table entries.
-Hand-off commands use the routine defaults. A fresh job always passes the selected
-slug with `-m`. The dispatcher checks `models[].slug` in `$CODEX_HOME/models_cache.json`
-(default `~/.codex/models_cache.json`). A readable cache must list the slug. If the cache cannot be read, the launch proceeds with that slug.
+For each fresh job, crossfeed passes the selected model with `-m`. It picks
+the newest visible model in the family from the launched Codex CLI's
+`model/list`. Only names of the form `gpt-<version>-sol` or
+`gpt-<version>-astra` qualify. Versions compare numerically, so 6.10
+beats 6.9. Effort is independent. Hand-offs use the routine defaults.
+
+`--model` takes priority over `CROSSFEED_EXECUTION_MODEL` for Sol jobs and
+`CROSSFEED_JUDGMENT_MODEL` for Astra jobs. Either pin can name any listed
+model, including a hidden one. An empty pin is an error. `--effort` overrides
+the table. After the quota guard passes, an unlisted pin or a family with
+no visible match and no pin stops the job with exit 2.
+
+If the list is unavailable, crossfeed honors pins and uses the latest
+eligible fresh job in the family for unpinned work. It looks for ledger
+rows with source `auto`, `last`, `table` or `table-unverified`, regardless
+of job status. With no usable history, it falls back to `gpt-6.2-sol`
+or `gpt-6.2-astra`. Without `--json`,
+`run` reports this fallback on stderr. It also announces an automatic
+model change until a job on the new model writes its ledger row.
 
 Jobs record `stakes`, `model`, `effort`, `model_source` and `effort_source`.
-Table selections use `table` or, for an unverified model, `table-unverified`.
-An explicit override records `flag`. Resumes inherit stakes, model and effort
+Model sources are `auto` for the newest listed version, `last` for a reused
+model, `table-unverified` for the built-in fallback, `env` for an environment
+pin and `flag` for `--model`. Older rows can contain `table`. Effort uses
+`table` or `flag`. Resumes inherit stakes, model and effort
 and record inherited sources as `resume`. Only effort accepts a new override.
 A legacy thread without a recorded model resumes without `-m` and records
 `legacy-unknown`. Legacy jobs default to routine stakes.
@@ -147,8 +162,7 @@ the window starts, rising with the time elapsed to 100% at its reset.
 The plugin includes the flag in its commands for a nondefault stop.
 A window counts until its reset. Without a reset it counts only on a
 reading at most 15 minutes old. A reported limit also stops the launch on
-a reading that fresh with a counted window. With no reading, or one dated
-more than 5 minutes ahead, `run` reports unknown quota and proceeds.
+a reading that fresh with a counted window. With no reading or one dated more than five minutes ahead, the quota guard allows the launch to continue through the remaining checks and prints a warning unless `--json` is set.
 
 If the guard refuses a review, report the work as unreviewed. The same
 instruction applies if Codex starts the review and then reports its usage limit.
@@ -205,6 +219,10 @@ or null. `until` uses the same units and null value as the JSON response.
 
 For fresh jobs, `report` counts the three historical cause values `limit`, `account-week` and `codex-surplus`. Other cause values remain in the job ledger. Its “jobs by model” line includes resumes
 and groups jobs without a recorded model name under “Codex default.”
+For each model in the window with a fresh `auto` job anywhere in the ledger,
+“auto since” gives the earliest such job's UTC start date. `report --json`
+maps these models to `YYYY-MM-DD` dates in `model_auto_since` and keeps
+counts in `by_model`.
 The report groups first-check results, successful read jobs' latest `used` ratings
 and stopped launches by job kind.
 

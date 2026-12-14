@@ -373,19 +373,31 @@ plugin.
   asked to work inside the workspace and run the brief's check. Ordinary runs request at most 40
   lines with the conclusion, evidence and what is not done. A `--json`
   run requests the answer format specified by the brief.
-- **Model and effort.** Routine execution uses `gpt-6.2-sol` at high effort.
-  Reviews, research and subagent hand-offs use the judgment model, `gpt-6.2-astra` by default.
-  `--stakes important` selects Astra for execution too and raises judgment
-  effort to xhigh. `CROSSFEED_EXECUTION_MODEL` and `CROSSFEED_JUDGMENT_MODEL`
-  replace the Sol and Astra slugs respectively. Fresh jobs pass the selected
-  model explicitly. A readable model cache must list it. With an unreadable
-  cache the dispatcher still passes the slug. Explicit `--model` and
-  `--effort` win. Resumes keep the prior stakes and model and inherit effort
-  unless the caller supplies an effort override.
+- **Model and effort.** Routine execution uses Sol. Reviews, research,
+  subagent hand-offs and all important jobs use Astra. Effort is high
+  except for important judgment jobs, which use xhigh. Explicit `--effort`
+  wins. Resumes keep the thread's model and stakes and inherit effort
+  unless overridden.
+  Fresh jobs and `decide` request `model/list` from the same Codex app-server
+  session after the quota exchange, even on a quota RPC error. The list
+  has its own five-second deadline and ten-page limit. An empty, malformed
+  or incomplete list leaves quota handling unchanged.
+  After the launch guard passes, `run` resolves the model before reserving
+  a job. `--model` wins over `CROSSFEED_EXECUTION_MODEL` (Sol) or
+  `CROSSFEED_JUDGMENT_MODEL` (Astra). Pins must appear on an available
+  list, which includes hidden models. For unpinned jobs, crossfeed picks the
+  highest dotted numeric version among visible `gpt-<version>-sol` or
+  `gpt-<version>-astra` names in the chosen family, regardless of effort.
+  An unlisted pin or a missing family without a pin gives exit 2.
+  With no usable list, pins stand. Unpinned jobs reuse the latest fresh
+  job's model in that family from a ledger row with source `auto`, `last`,
+  `table` or `table-unverified`, regardless of status. With no such row,
+  crossfeed uses `gpt-6.2-sol` or `gpt-6.2-astra`. Fresh jobs always pass
+  the selected model with `-m`.
 - **Launch guard.** After validating the brief and arguments, `run`
   reads quota before allocating a job directory, including for a resume.
-  A missing reading or one dated more than 5 minutes ahead prints a quota
-  warning and the launch proceeds. A window counts until its reset, or,
+  With no reading or one dated more than five minutes ahead, the quota guard allows the launch to continue through the remaining checks and prints a warning unless `--json` is set.
+  A window counts until its reset, or,
   without a reset time, when the reading is at most 15 minutes old.
   A reported limit stops the launch only with a reading that fresh and at
   least one counted window. Any counted window of at most 360 minutes
@@ -585,15 +597,16 @@ probe that failed is unavailable.
   `g` is unknown.
 
 For a planned Claude start: if the host allows a move, the tier is B,
-the Codex table gives a model, and either `g > 0` or a Claude block stops
-the start while Codex is not stopped, `route` to Codex with the table's
+crossfeed can select a Codex model, and either `g > 0` or a Claude block stops
+the start while Codex is not stopped, `route` to Codex with the selected
 model and effort; else `defer` on a Claude block; else `run`. For a
 planned Codex start: if Codex is stopped, the host allows a move and the
 fallback Claude model has no Claude block, `route` to Claude with that
 model and the default effort; else `defer` if Codex is stopped; else
-`run`, filling a null model or effort from the Codex table. An error from
-the table never changes the order: the move to Codex is skipped, or the
-start keeps the planned values, and the error goes into `reason`.
+`run`, filling a null model or effort using the same rules as a fresh job.
+If model selection fails, crossfeed skips the move to Codex or keeps
+the planned values and puts the error in `reason`. `decide` prints no
+model notices and reads the ledger only for an unpinned fallback.
 
 Claude's retry time is the latest reset among its active blocks, or
 unknown when one of them has none. Codex's retry time is the first whole
@@ -621,8 +634,9 @@ A known block on the planned provider can still trigger a move to the other one.
 
 Each answer to a valid request appends one `admission` row: `host`,
 `session`, the `planned` provider, `movable`, `background`, `action`,
-`provider`, `until`, `model`, `tier`, `reason`, `codex_g`, `codex_weekly`,
-`five_hour`, `seven_day` and `bucket_state`. A failed write leaves the
+`provider`, `until`, `model`, `model_source`, `tier`, `reason`, `codex_g`, `codex_weekly`,
+`five_hour`, `seven_day` and `bucket_state`. The source is null when
+crossfeed made no Codex model selection. A failed write leaves the
 answer unchanged.
 
 ### One rule set in two runtimes
@@ -728,7 +742,9 @@ the original event continue.
   their latest rating (`yes`, `partly` or `no`) or counts them as unrated.
 - **jobs handed off by cause** counts fresh jobs labeled `limit`, `account-week` or `codex-surplus`. Other cause values remain in the ledger.
 - **jobs by model** counts all recorded jobs, including resumes. A missing
-  model name counts under `Codex default`.
+  model name counts under `Codex default`. Each model in the window also
+  shows the earliest UTC start date of any fresh `auto` job on that model,
+  even before the window, if one exists.
 - **launches stopped at the Codex stop** counts pre-launch guard refusals
   by kind. These launches have no job record.
 - **nudges** counts historical balance notices, stretch reminders and context notices.

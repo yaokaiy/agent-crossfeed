@@ -4,6 +4,18 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- Fresh jobs and `decide` automatically select the newest visible Sol or Astra version listed by the launched Codex CLI. `run` announces changes and `report` shows when each model first ran automatically.
+- Job rows now set `model_source` to `env` for environment pins. Admission rows also record the Codex model source.
+- When Codex is stopped, `run` exits 75 before checking whether a pin is listed. Previously, a readable model cache that excluded the pin caused exit 2.
+
+### Removed
+
+- The `models_cache.json` check. Crossfeed checks pins against the CLI's live model list when available.
+
 ## 0.7.0 - 2026-12-11
 
 ### Added

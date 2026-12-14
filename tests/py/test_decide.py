@@ -137,6 +137,14 @@ class DecisionTests(CrossfeedCase):
         answer = self.decide(provider="codex", model="planned", effort="max")
         self.assertEqual((answer["until"], answer["model"], answer["effort"]), ((NOW + 100) * 1000, "planned", "max"))
 
+    def test_codex_choices_keep_contract_one_fields(self):
+        for provider, action in (("codex", "run"), ("claude", "route")):
+            with self.subTest(provider=provider):
+                answer = self.decide(provider=provider, movable=True)
+                self.assertEqual((answer["contract"], answer["provider"], answer["action"]), (1, "codex", action))
+                self.assertEqual(set(answer), {"contract", "provider", "action", "until", "model", "effort",
+                                               "tier", "fitReason", "reason", "claude", "codex"})
+
     def test_codex_runs_with_independent_model_and_effort_defaults(self):
         for supplied, expected in [({}, ("gpt-6.2-astra", "xhigh")), ({"model": "mine"}, ("mine", "xhigh")),
                                    ({"effort": "low"}, ("gpt-6.2-astra", "low"))]:
@@ -180,18 +188,18 @@ class DecisionTests(CrossfeedCase):
         self.assertIsNone(self.decide(provider="codex", movable=True)["until"])
 
     def test_model_table_error_preserves_planned_fields_and_decision_order(self):
-        codex_home = Path(os.environ["CODEX_HOME"])
-        codex_home.mkdir()
-        (codex_home / "models_cache.json").write_text("{}")
+        os.environ["FAKE_CODEX_MODEL_PAGES"] = json.dumps([
+            {"data": [{"model": "other", "hidden": False}], "nextCursor": None}])
+        reason = "the Codex CLI lists no Astra model (listed: other); set CROSSFEED_JUDGMENT_MODEL to one of them"
         for provider, action, model, effort in [("claude", "run", "opus", "max"), ("codex", "run", None, None),
                                                ("codex", "run", None, "max")]:
             answer = self.decide(provider=provider, model=model, effort=effort, movable=True)
             self.assertEqual((answer["action"], answer["model"], answer["effort"]), (action, model, effort))
-            self.assertIn("models_cache", answer["reason"])
+            self.assertEqual(answer["reason"], reason)
         self.usage("Current session: 100% used")
         answer = self.decide(movable=True)
         self.assertEqual((answer["action"], answer["model"], answer["effort"]), ("defer", None, None))
-        self.assertIn("models_cache", answer["reason"])
+        self.assertTrue(answer["reason"].endswith(reason))
 
     def test_probe_failures_use_only_available_facts(self):
         os.environ["FAKE_CODEX_APPSERVER"] = "error"
@@ -394,6 +402,7 @@ class DecisionTests(CrossfeedCase):
                          {"type": "admission", "host": "orca", "session": "worker-1", "planned": "claude",
                           "movable": True, "background": True, "until": None,
                           "action": "route", "provider": "codex", "model": answer["model"], "tier": "B",
+                          "model_source": "auto",
                           "reason": answer["reason"], "codex_g": 1, "codex_weekly": 0, "five_hour": 10,
                           "seven_day": 20, "bucket_state": "ok"})
         self.decide()

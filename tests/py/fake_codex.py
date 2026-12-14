@@ -31,6 +31,9 @@ def app_server():
     if mode == "stubborn":
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     initialized = False
+    quota_requested = False
+    page = 0
+    cursor = None
     for line in sys.stdin:
         if mode in ("hang", "stubborn", "partial"):
             if mode == "partial":
@@ -38,6 +41,9 @@ def app_server():
             continue
         request = json.loads(line)
         method = request["method"]
+        if os.environ.get("FAKE_CODEX_RPC_LOG"):
+            with open(os.environ["FAKE_CODEX_RPC_LOG"], "a") as log:
+                print(method, file=log)
         if method == "initialize":
             manifest = Path(__file__).resolve().parents[2] / ".claude-plugin" / "plugin.json"
             version = json.loads(manifest.read_text())["version"]
@@ -57,6 +63,7 @@ def app_server():
         elif method == "account/rateLimits/read":
             assert initialized
             assert request == {"id": 2, "method": "account/rateLimits/read"}
+            quota_requested = True
             if mode == "logged-out":
                 reply({"id": 2, "error": {"code": -32000, "message": "Not logged in"}})
                 continue
@@ -74,6 +81,27 @@ def app_server():
                     "rateLimitReachedType": None,
                 }
             reply({"id": 2, "result": {"rateLimits": limits}})
+        elif method == "model/list":
+            assert quota_requested
+            params = {"includeHidden": True}
+            if page:
+                params["cursor"] = cursor
+            assert request["params"] == params
+            if mode == "model-silent":
+                continue
+            if mode == "model-error":
+                reply({"id": request["id"], "error": {"code": -32601, "message": "Method not found"}})
+                continue
+            if mode == "project-models":
+                result = json.loads(Path("models.json").read_text(encoding="utf-8"))
+            elif "FAKE_CODEX_MODEL_PAGES" in os.environ:
+                result = json.loads(os.environ["FAKE_CODEX_MODEL_PAGES"])[page]
+            else:
+                slugs = ("gpt-6.2-astra", "gpt-6.2-sol", "m", "mine", "custom", "original-model")
+                result = {"data": [{"model": slug, "hidden": False} for slug in slugs], "nextCursor": None}
+            reply({"id": request["id"], "result": result})
+            cursor = result.get("nextCursor") if isinstance(result, dict) else None
+            page += 1
     return 0
 
 

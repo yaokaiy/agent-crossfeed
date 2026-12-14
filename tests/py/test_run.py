@@ -349,10 +349,9 @@ class RunTests(CrossfeedCase):
         self.assertEqual((record["model"], record["model_source"]), (model, source))
         return record
 
-    def cache(self, *models):
-        cache = Path(self.env["CODEX_HOME"]) / "models_cache.json"
-        cache.parent.mkdir(exist_ok=True)
-        cache.write_text(json.dumps({"models": [{"slug": slug} for slug in models]}))
+    def list_models(self, *models):
+        self.env["FAKE_CODEX_MODEL_PAGES"] = json.dumps([
+            {"data": [{"model": slug, "hidden": False} for slug in models], "nextCursor": None}])
 
     def test_review_usage_limit_is_not_reviewed(self):
         result = self.run_job(["--kind", "review"], mode="limit")
@@ -368,12 +367,12 @@ class RunTests(CrossfeedCase):
         self.assertEqual(self.records(), [])
 
     def test_subagent_judgment_does_not_depend_on_tier(self):
-        job = self.assert_run_model(["--kind", "subagent"], "judge", "table-unverified",
-                                    CROSSFEED_JUDGMENT_MODEL="judge")
+        job = self.assert_run_model(["--kind", "subagent"], "judge", "env",
+                                    CROSSFEED_JUDGMENT_MODEL="judge", FAKE_CODEX_APPSERVER="model-error")
         self.assertNotIn("tier", job)
 
     def test_role_stakes_table(self):
-        self.cache("exec-model", "judge-model")
+        self.list_models("exec-model", "judge-model")
         env = dict(CROSSFEED_EXECUTION_MODEL="exec-model", CROSSFEED_JUDGMENT_MODEL="judge-model")
         for kind, judge in (("review", True), ("research", True), ("subagent", True),
                             ("task", False), ("custom", False)):
@@ -382,27 +381,38 @@ class RunTests(CrossfeedCase):
                 args = ["--kind", kind] + (["--stakes", stakes] if important else [])
                 with self.subTest(kind=kind, stakes=stakes):
                     model = "judge-model" if important or judge else "exec-model"
-                    job = self.assert_run_model(args, model, "table", **env)
+                    job = self.assert_run_model(args, model, "env", **env)
                     effort = "xhigh" if important and judge else "high"
                     self.assertEqual((job["stakes"], job["effort"], job["effort_source"]), (stakes, effort, "table"))
                     self.assertIn('model_reasoning_effort="{}"'.format(effort),
                                   json.loads((self.root / "model-argv.json").read_text()))
 
     def test_missing_slug(self):
-        self.cache("other")
+        self.list_models("other")
         for args, var in (([], "EXECUTION"), (["--kind", "review"], "JUDGMENT"),
                           (["--model", "missing"], "EXECUTION")):
             argv = self.root / "argv"
             result = self.run_job(args, FAKE_CODEX_ARGV=str(argv))
-            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.returncode, 2)
             self.assertIn(("CROSSFEED_" + var + "_MODEL").encode(), result.stderr)
             self.assertFalse(argv.exists())
 
     def test_unreadable_cache(self):
         cache = Path(self.env["CODEX_HOME"]) / "models_cache.json"
         cache.mkdir(parents=True)  # open() fails even when tests run with elevated privileges.
+        self.env["FAKE_CODEX_APPSERVER"] = "model-error"
         self.assert_run_model([], "gpt-6.2-sol", "table-unverified")
         self.assert_run_model(["--kind", "review"], "gpt-6.2-astra", "table-unverified")
+
+    def test_flags_beat_env_and_resume_ignores_changed_pins(self):
+        job = self.assert_run_model(["--kind", "review", "--stakes", "important",
+                                     "--model", "custom", "--effort", "low"],
+                                    "custom", "flag", CROSSFEED_JUDGMENT_MODEL="other")
+        self.assertEqual((job["effort"], job["effort_source"]), ("low", "flag"))
+        resumed = self.assert_run_model(["--resume", job["id"]], "custom", "resume",
+                                        CROSSFEED_JUDGMENT_MODEL="", CROSSFEED_EXECUTION_MODEL="new")
+        self.assertEqual((resumed["stakes"], resumed["effort"], resumed["effort_source"]),
+                         ("important", "low", "resume"))
 
     def test_flag_sources_and_resume(self):
         job = self.assert_run_model(["--model", "custom", "--effort", "max", "--stakes", "important"], "custom", "flag")

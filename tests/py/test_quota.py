@@ -60,9 +60,10 @@ class QuotaTests(CrossfeedCase):
         brief = self.root / "brief.md"
         brief.write_text("Check the parser.")
 
-        def read_again():
+        def read_again(**kwargs):
             if probe.call_count == 1:
-                return read_quota()
+                return read_quota(**kwargs)
+            self.assertFalse(kwargs)
             if isinstance(after, Exception):
                 raise after
             with patch.dict(os.environ, FAKE_CODEX_RATE_LIMITS=json.dumps(after)):
