@@ -184,9 +184,13 @@ With `run --json`, a handled interrupt writes the job's end row before
 stopping that group. The ordinary text command collects final accounting
 before writing its end row. An interrupt before job allocation can end
 `run` without a job record.
+The `tokens` field in a job row holds the running totals Codex reported
+for the thread, including prior turns on a resume, or zeros if no turn completed.
 
 `check` runs your check command and records pass or fail for the job. The
-verdict comes from the command's exit status, not from the model. `used`
+verdict comes from the command's exit status, not from the model. The
+report skips checks with exit status 126 or 127, the shell's codes for a
+command it could not run, when selecting the first check. `used`
 records whether the result of a successful job was used: `yes`, `partly` or
 `no`. That one is the model's own rating, and a later rating replaces an
 earlier one. The plugin sends `record` one JSON object per line with a
@@ -225,6 +229,9 @@ maps these models to `YYYY-MM-DD` dates in `model_auto_since` and keeps
 counts in `by_model`.
 The report groups first-check results, successful read jobs' latest `used` ratings
 and stopped launches by job kind.
+For the hand-off `run` count, the report takes fresh `subagent` jobs that
+have ended, in start order. Each matches the newest unmatched hand-off with
+the same session ID at or before the job's start, if there is one.
 
 ### Other hosts
 

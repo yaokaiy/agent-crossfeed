@@ -71,6 +71,25 @@ class RunTests(CrossfeedCase):
             self.assertIn(b"--cause", result.stderr)
         self.assertEqual(len(self.records()), 2)
 
+    def test_resume_prints_token_growth_and_records_thread_total(self):
+        first = self.run_job()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn(b"codex tokens 12321\n", first.stdout)
+        job, = self.records()
+        usage = {"input_tokens": 30000, "cached_input_tokens": 900,
+                 "output_tokens": 700, "reasoning_output_tokens": 30}
+        result = self.run_job(["--resume", job["id"]], FAKE_CODEX_USAGE=json.dumps(usage))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        resumed = self.records()[-1]
+        self.assertEqual(resumed["codex_thread"], job["codex_thread"])
+        self.assertEqual(resumed["tokens"], {"input": 30000, "cached": 900, "output": 700, "reasoning": 30})
+        with self.subTest(output="run"):
+            self.assertIn(b"codex tokens 18379\n", result.stdout)
+        with self.subTest(output="report"):
+            report = run_crossfeed(["report", "--json"], env=self.env)
+            self.assertEqual(report.returncode, 0, report.stderr)
+            self.assertEqual(json.loads(report.stdout)["tokens"], 30700)
+
     def test_run_session_flag_and_environment(self):
         for args, environment, session in (
             ([], "environment-session", "environment-session"),

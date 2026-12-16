@@ -254,6 +254,18 @@ class ReportTests(CrossfeedCase):
                 self.assertEqual(report["by_kind"]["task"], {"jobs": 1, "checked": 1, "passed": passed})
                 self.assertEqual(report["unchecked"], 0)
 
+    def fold(self, records):
+        return load_crossfeed().fold(records, self.now - datetime.timedelta(days=7))
+
+    def test_first_check_skips_exit_127_before_pass(self):
+        records = [self.job(), dict(self.check_record("one", "fail"), exit=127), self.check_record("one", "pass")]
+        self.assertEqual(self.fold(records)["by_kind"]["task"], {"jobs": 1, "checked": 1, "passed": 1})
+
+    def test_exit_126_alone_leaves_job_unchecked(self):
+        report = self.fold([self.job(), dict(self.check_record("one", "fail"), exit=126)])
+        self.assertEqual(report["by_kind"]["task"], {"jobs": 1, "checked": 0, "passed": 0})
+        self.assertEqual(report["unchecked"], 1)
+
     def test_lockout_is_deduplicated(self):
         reset_at = (self.now + datetime.timedelta(hours=1)).isoformat()
         for session in ("one", "two"):
@@ -461,11 +473,96 @@ class ReportTests(CrossfeedCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["used"]["task"], {"yes": 1, "partly": 1, "no": 0, "unrated": 0})
 
+    def token_job(self, job_id, thread, total, resume_of=None, **kwargs):
+        return dict(self.job(job_id, tokens={"input": total, "output": 0}, **kwargs),
+                    codex_thread=thread, resume_of=resume_of)
+
+    def test_resume_counts_only_thread_growth(self):
+        records = [self.token_job("a", "t", 110), self.token_job("b", "t", 165, resume_of="a")]
+        self.assertEqual(self.fold(records)["tokens"], 165)
+
+    def test_interruption_does_not_reset_thread_total(self):
+        records = [self.token_job("a", "t", 110),
+                   self.token_job("b", "t", 0, resume_of="a", status="interrupted"),
+                   self.token_job("c", "t", 180, resume_of="b")]
+        self.assertEqual(self.fold(records)["tokens"], 180)
+
+    def test_resume_subtracts_tokens_before_cutoff(self):
+        old = (self.now - datetime.timedelta(days=8)).isoformat()
+        records = [self.token_job("a", "t", 110, ts=old), self.token_job("b", "t", 165, resume_of="a")]
+        self.assertEqual(self.fold(records)["tokens"], 55)
+
+    def test_resume_from_older_job_uses_thread_maximum(self):
+        records = [self.token_job("a", "t", 110), self.token_job("b", "t", 150, resume_of="a"),
+                   self.token_job("c", "t", 220, resume_of="a")]
+        self.assertEqual(self.fold(records)["tokens"], 220)
+
+    def test_interleaved_threads_count_separately(self):
+        records = [self.token_job("a", "first", 100), self.token_job("b", "second", 50),
+                   self.token_job("c", "first", 130, resume_of="a"), self.token_job("d", "second", 90, resume_of="b")]
+        self.assertEqual(self.fold(records)["tokens"], 220)
+
+    def test_jobs_without_threads_count_independently(self):
+        records = [self.token_job("a", None, 100), self.token_job("b", None, 50)]
+        self.assertEqual(self.fold(records)["tokens"], 150)
+
+    def handoff(self, seconds=0, session="session-one", brief_file="saved.md"):
+        return {"type": "decision", "ts": (self.now + datetime.timedelta(seconds=seconds)).isoformat(),
+                "eligible": True, "handed_off": True, "session": session, "brief_file": brief_file}
+
+    def handoff_job(self, job_id="one", seconds=44, kind="subagent", brief_file="edited.md", **kwargs):
+        start = self.now + datetime.timedelta(seconds=seconds)
+        return dict(self.job(job_id, kind=kind, ts=(start + datetime.timedelta(seconds=60)).isoformat()),
+                    started=start.isoformat(), brief_file=brief_file, **kwargs)
+
+    def test_handoff_counts_an_edited_brief(self):
+        report = self.fold([self.handoff(), self.handoff_job()])
+        self.assertEqual(report["decisions"]["run"], 1)
+
+    def test_handoff_needs_no_brief_path(self):
+        report = self.fold([self.handoff(brief_file=None), self.handoff_job(brief_file=None)])
+        self.assertEqual(report["decisions"]["run"], 1)
+
+    def test_one_job_counts_for_only_one_handoff(self):
+        report = self.fold([self.handoff(), self.handoff(2), self.handoff_job()])
+        self.assertEqual(report["decisions"]["run"], 1)
+
+    def test_two_jobs_count_for_two_handoffs(self):
+        records = [self.handoff(), self.handoff(2), self.handoff_job("one", 30), self.handoff_job("two", 40)]
+        self.assertEqual(self.fold(records)["decisions"]["run"], 2)
+
+    def test_handoffs_match_in_time_order_without_a_deadline(self):
+        records = [self.handoff(60), self.handoff(), self.handoff_job("late", 3600), self.handoff_job("early", 30)]
+        self.assertEqual(self.fold(records)["decisions"]["run"], 2)
+
+    def test_unanswered_handoff_before_cutoff_does_not_take_a_later_job(self):
+        records = [self.handoff(-8 * 86400), self.handoff(), self.handoff_job()]
+        self.assertEqual(self.fold(records)["decisions"], {
+            "total": 1, "ineligible": 0, "handed_off": 1, "run": 1, "stayed": 0})
+
+    def test_handoff_requires_a_fresh_subagent_in_the_same_session(self):
+        for fields in ({"kind": "task"}, {"seconds": -5}, {"resume_of": "prior"}, {"session": "other"}):
+            with self.subTest(**fields):
+                report = self.fold([self.handoff(), self.handoff_job(**fields)])
+                self.assertEqual(report["decisions"]["run"], 0)
+
+    def test_handoff_without_session_cannot_match(self):
+        for session in ("session-one", None):
+            with self.subTest(session=session):
+                report = self.fold([self.handoff(session=None), self.handoff_job(session=session)])
+                self.assertEqual(report["decisions"]["run"], 0)
+
+    def test_matching_brief_does_not_count_other_job_kinds(self):
+        for kind in ("task", "research", "review"):
+            with self.subTest(kind=kind):
+                report = self.fold([self.handoff(), self.handoff_job(kind=kind, brief_file="saved.md")])
+                self.assertEqual(report["decisions"]["run"], 0)
+
     def test_report_decisions_and_used(self):
         old = (self.now - datetime.timedelta(days=8)).isoformat()
         decision = {"type": "decision", "ts": self.stamp, "eligible": True, "handed_off": True}
         self.write_records([
-            dict(decision, brief_file="old.md"),
+            self.handoff(-60),
             dict(decision, brief_file="missing.md"),
             dict(decision, brief_file=""),
             dict(decision, brief_file=[]),
@@ -477,12 +574,12 @@ class ReportTests(CrossfeedCase):
             dict(decision, handed_off="true"),
             dict(decision, eligible=False, handed_off=True),
             {"type": "decision", "ts": self.stamp, "handed_off": False},
-            dict(self.job("old", status="failed", ts=old), brief_file="old.md"),
+            self.job("old", status="failed", ts=old),
             dict(self.job("revision"), brief_file=""),
             {"type": "job", "brief_file": "missing.md", "status": "done"},
             self.job("accepted"), self.job("declined"), self.job("unrated"),
             self.job("old-done", ts=old),
-            dict(self.job("write"), sandbox="workspace-write"), self.job("failed", status="failed"),
+            dict(self.job("write"), sandbox="workspace-write"), self.job("failed", kind="subagent", status="failed"),
             dict(self.job("running"), status="running"),
             {"type": "use", "id": "revision", "verdict": "no", "ts": self.stamp},
             {"type": "use", "id": "revision", "verdict": "partly", "ts": old},

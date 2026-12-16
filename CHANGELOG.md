@@ -4,6 +4,17 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- `report` counts a thread's tokens once across resumes. The job summary for a resume shows only the increase in the thread's token count.
+- `report` skips checks with exit status 126 or 127, the shell's codes for a command it could not run, when choosing a job's first check.
+
+### Changed
+
+- For the hand-off `run` count, `report` now matches each fresh `subagent` job that has ended to the newest unmatched earlier hand-off in the same session, if there is one. A job counts for one hand-off at most. The brief paths can differ or be missing.
+
 ## 0.8.0 - 2026-12-14
 
 ### Changed

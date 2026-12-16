@@ -32,8 +32,8 @@ Goals:
    reset, and fewer hours without that model, for the same work.
 3. Crossfeed uses the user's existing Codex configuration. Workspace
    writes must be configured for `codex exec`.
-4. Every job the dispatcher finishes leaves a record: what ran, how long it
-   took, how many Codex tokens it used, and, when a check was run, whether
+4. Every job the dispatcher finishes leaves a record of what ran, how long
+   it took and the token counts Codex reported. Each check records whether
    it passed.
 
 Non-goals:
@@ -461,13 +461,12 @@ plugin.
   rested on; best effort, a failed write is logged), one per rating of a
   successful job's result (`use`; the last one counts), and one per valid
   `decide` request (`admission`, below). A check records the
-  program's name, not its arguments. A job records the `--brief-file` it
-  was given, which links a hand-off's decision to the job started from it,
-  and, when `--session` is omitted, the session in `CLAUDE_CODE_SESSION_ID`.
-  A job's line is written when it ends, so a running job is not linked yet.
-  A hand-off whose brief could not be saved, or whose command `run` rejected
-  before it started a job, has no link. `lockout --last` prints the
-  reset time of the newest 5-hour lockout that has one. `run --cause
+  program's name, not its arguments. When a job ends, its row records the
+  `--brief-file` path if supplied and the session from `--session` or,
+  when omitted, `CLAUDE_CODE_SESSION_ID`. The report matches hand-offs by
+  session and start time, so the brief can be edited or copied.
+  `lockout --last` prints the reset time of the newest 5-hour lockout
+  that has one. `run --cause
   <word>` stores why a job was handed off.
   Jobs record a boolean `write` role, which a resume inherits. For
   older rows without `write`, `sandbox: "workspace-write"` identifies a
@@ -730,13 +729,19 @@ the original event continue.
   five-hour reading was 95% or more, and the time from each to its window's
   reset. This is the time the window stayed closed, an upper bound on time
   lost;
-- **jobs** by outcome, Codex tokens, and median job time;
-- **first-delivery checks** gives first recorded checks passed out of jobs
-  checked for each kind. The unchecked count is a total across kinds.
-- **subagent calls**: how many were not eligible, how many were handed to
-  Codex and of those how many are linked by their saved brief to a job that
-  has ended, and how many stayed on Claude (eligible calls it did not hand
-  off, including any that another hook refused afterwards);
+- **jobs** by outcome, Codex tokens and median job time. The report counts
+  each thread's tokens once across resumes. Each job adds only the increase
+  over the highest total recorded earlier, even before the reporting period.
+- **first-delivery checks** shows how many jobs passed their first check
+  out of all jobs checked, by kind. The report skips checks with exit 126
+  or 127. Jobs with no remaining check count as unchecked across all kinds.
+- **subagent calls** counts ineligible calls, hand-offs to Codex and eligible
+  calls that stayed on Claude, including calls another hook later refused.
+  For `run`, the report considers fresh `subagent` jobs in start order.
+  Each matches the newest unmatched hand-off in the same session at or
+  before the job's start, if there is one, so an earlier hand-off that never
+  ran does not take its place. A job counts for one hand-off at most. Both
+  need a session ID. A job appears only after it ends.
 - **agent starts** by origin and outcome, and **breaker stops**. These counts are unavailable until background events have been recorded.
 - **read job results used** groups successful read jobs by kind and shows
   their latest rating (`yes`, `partly` or `no`) or counts them as unrated.

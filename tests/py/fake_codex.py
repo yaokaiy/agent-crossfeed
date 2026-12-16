@@ -227,10 +227,13 @@ def execute():
         result.write_bytes("\ufeff检查 naïve\r\n下一行\r\n".encode("utf-8"))
     else:
         result.write_text(text, encoding="utf-8")
-    reply({"type": "turn.completed", "usage": {
+    usage = {
         "input_tokens": 12000, "cached_input_tokens": 500, "cache_write_input_tokens": 99,
         "output_tokens": 321, "reasoning_output_tokens": 21,
-    }})
+    }
+    if "FAKE_CODEX_USAGE" in os.environ:
+        usage = json.loads(os.environ["FAKE_CODEX_USAGE"])
+    reply({"type": "turn.completed", "usage": usage})
     if mode == "garbage":
         print("trailing garbage", flush=True)
     return 1 if mode == "limit-with-result" else 0

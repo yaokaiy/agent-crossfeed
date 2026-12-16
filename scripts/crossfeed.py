@@ -1003,7 +1003,24 @@ def _deferred_review(until):
             "Report it as not reviewed and rerun the same command {}. Do not wait or poll for that time.".format(when))
 
 
-def _print_job(record, job_dir, capped, errors, timeout_minutes, change_list, unavailable_reason, error_events,
+def _token_growth(record, thread_totals):
+    """Count only the increase over the thread's highest total in earlier ledger rows."""
+    tokens = record.get("tokens")
+    if not isinstance(tokens, dict):
+        return 0
+    total = sum(value for value in (tokens.get("input"), tokens.get("output"))
+                if type(value) is int and value >= 0)
+    thread = record.get("codex_thread")
+    if not _record_text(thread):
+        return total
+    previous = thread_totals.get(thread, 0)
+    if total <= previous:
+        return 0
+    thread_totals[thread] = total
+    return total - previous
+
+
+def _print_job(record, tokens, job_dir, capped, errors, timeout_minutes, change_list, unavailable_reason, error_events,
                output, review_guidance=None):
     show = partial(print, file=output)
     if record["status"] == "done":
@@ -1016,7 +1033,7 @@ def _print_job(record, job_dir, capped, errors, timeout_minutes, change_list, un
     write = _job_writes(record)
     show("[crossfeed] job {} {} in {}m{:02d}s; kind {}; {}; codex tokens {}".format(
         record["id"], record["status"], minutes, seconds, record["kind"],
-        "write" if write else "read", record["tokens"]["input"] + record["tokens"]["output"]))
+        "write" if write else "read", tokens))
     if record["artifact"] is not None:
         show("[crossfeed] artifact {} round {}".format(record["artifact"], record["round"]))
     if record["status"] == "done" and error_events:
@@ -1266,6 +1283,7 @@ def _review_root(records, parent, artifact):
 
 def _prepare_run(args):
     thread = None
+    args.thread_totals = {}
     args.review_root = None
     args.effort_source = "flag" if args.effort is not None else "table"
     if args.owner_ok is not None:
@@ -1308,6 +1326,9 @@ def _prepare_run(args):
             raise ValueError("job has no Codex thread: {}".format(args.resume))
         if not isinstance(prior.get("dir"), str) or not prior["dir"]:
             raise ValueError("job has no valid directory: {}".format(args.resume))
+        for row in records:
+            if isinstance(row, dict) and row.get("type") == "job" and row.get("codex_thread") == thread:
+                _token_growth(row, args.thread_totals)
         args.dir = prior["dir"]
         args.write = _job_writes(prior)
         args.model = prior.get("model")
@@ -1487,7 +1508,8 @@ def _run_allocated_job(args, job_dir, now, brief, role, resume_thread, interrupt
         status = "not-started" if refused else record["status"]
         return _print_run_json(status, record["exit"], job_dir, capped[0], change_list,
                                error="\n".join(errors) if refused and errors else review_guidance, until=until)
-    _print_job(record, job_dir, capped, errors, args.timeout, change_list, unavailable_reason, error_events,
+    tokens = _token_growth(record, args.thread_totals)
+    _print_job(record, tokens, job_dir, capped, errors, args.timeout, change_list, unavailable_reason, error_events,
                sys.stdout, review_guidance)
     return record["exit"]
 
@@ -2514,7 +2536,7 @@ def _receipt(args) -> int:
         stale_paths = [path for path, mtime_ns in path_mtimes_ns if mtime_ns > started_ns]
     directory = home().absolute() / "jobs" / job["id"]
     brief_path, result_path = directory / "brief.md", directory / "result.md"
-    _, uses = _report_links(records)
+    uses = _latest_uses(records)
     receipt = {
         "id": job["id"], "artifact": args.artifact, "kind": job["kind"], "round": job.get("round"),
         "started": job.get("started"), "ts": job.get("ts"), "model": job.get("model"),
@@ -2564,42 +2586,50 @@ def _first_checks(records):
     checks = {}
     for record in records:
         if (isinstance(record, dict) and record.get("type") == "check"
-                and isinstance(record.get("id"), str) and record.get("verdict") in ("pass", "fail")):
+                and isinstance(record.get("id"), str) and record.get("verdict") in ("pass", "fail")
+                and record.get("exit") not in (126, 127)):
             checks.setdefault(record["id"], record["verdict"])
     return checks
 
 
-def _report_links(records):
-    briefs = set()
+def _latest_uses(records):
     uses = {}
     for record in records:
-        if not isinstance(record, dict):
-            continue
-        kind = record.get("type")
-        if kind == "job" and isinstance(record.get("id"), str):
-            brief = record.get("brief_file")
-            if isinstance(brief, str) and brief:
-                briefs.add(brief)
-        elif (kind == "use" and isinstance(record.get("id"), str)
-              and record.get("verdict") in USE_VERDICTS):
+        if (isinstance(record, dict) and record.get("type") == "use"
+                and isinstance(record.get("id"), str) and record.get("verdict") in USE_VERDICTS):
             uses[record["id"]] = record["verdict"]
-    return briefs, uses
+    return uses
 
 
-def _fold_decision(counts, record, briefs):
+def _fold_decision(counts, record):
+    """Count a valid decision and return whether it was a hand-off."""
     eligible, handed_off = record.get("eligible"), record.get("handed_off")
     if not (isinstance(eligible, bool) and isinstance(handed_off, bool)) or (handed_off and not eligible):
-        return
+        return False
     counts["total"] += 1
     if not eligible:
         counts["ineligible"] += 1
     elif handed_off:
         counts["handed_off"] += 1
-        brief = record.get("brief_file")
-        if isinstance(brief, str) and brief in briefs:
-            counts["run"] += 1
     else:
         counts["stayed"] += 1
+    return handed_off
+
+
+def _count_runs(handoffs, starts):
+    """Count the hand-offs matched when each start takes the newest one still open.
+
+    Older hand-offs, including any before the window, never displace a newer one, and any
+    order matches equally many, so a single forward pass gives the count.
+    """
+    handoffs = sorted(handoffs)
+    matched = 0
+    for start in sorted(starts):
+        if matched == len(handoffs):
+            break
+        if handoffs[matched] <= start:
+            matched += 1
+    return matched
 
 
 JOB_KINDS = ("task", "subagent", "research", "review")
@@ -2630,12 +2660,6 @@ def _fold_job(summary, record, checks, walls):
     counts["jobs"] += 1
     counts["checked"] += int(verdict is not None)
     counts["passed"] += int(verdict == "pass")
-    tokens = record.get("tokens")
-    if isinstance(tokens, dict):
-        for name in ("input", "output"):
-            value = tokens.get(name)
-            if type(value) is int and value >= 0:
-                summary["tokens"] += value
     wall = record.get("wall_s")
     if _finite_number(wall) and wall >= 0:
         walls.append(wall)
@@ -2670,7 +2694,10 @@ def fold(records: list, since: datetime.datetime) -> dict:
         "used": {kind: dict.fromkeys((*USE_VERDICTS, "unrated"), 0) for kind in JOB_KINDS},
     }
     checks = _first_checks(records)
-    briefs, uses = _report_links(records)
+    uses = _latest_uses(records)
+    thread_totals = {}
+    handoffs = {}
+    subagent_starts = {}
     auto_since = {}
     walls = []
     reminders = []
@@ -2679,6 +2706,9 @@ def fold(records: list, since: datetime.datetime) -> dict:
         if not isinstance(record, dict):
             continue
         kind = record.get("type")
+        if kind == "job":
+            # Earlier rows establish the running total even before the report window.
+            tokens = _token_growth(record, thread_totals)
         if kind == "job" and record.get("resume_of") is None and record.get("model_source") == "auto":
             model = record.get("model")
             started = _parse_timestamp(record.get("started"))
@@ -2711,8 +2741,9 @@ def fold(records: list, since: datetime.datetime) -> dict:
                 summary["unknown_resets"] += 1
             else:
                 summary["locked_s"] += max(0, int((reset - timestamp).total_seconds()))
-        elif record.get("type") == "decision":
-            _fold_decision(summary["decisions"], record, briefs)
+        elif kind == "decision":
+            if _fold_decision(summary["decisions"], record) and _record_text(record.get("session")):
+                handoffs.setdefault(record["session"], []).append(timestamp)
         elif kind == "admission" and isinstance(record.get("host"), str) and record.get("action") in ("run", "route", "defer"):
             counts = summary["admissions"].setdefault(record["host"], {})
             action = record["action"]
@@ -2724,17 +2755,22 @@ def fold(records: list, since: datetime.datetime) -> dict:
             summary["nudges"][record["kind"]] += 1
             if record["kind"] == "stretch" and _record_text(record.get("session")):
                 reminders.append((record["session"], timestamp))
-        elif (record.get("type") == "job" and isinstance(record.get("id"), str)
+        elif (kind == "job" and isinstance(record.get("id"), str)
               and record.get("status") in ("done", "failed", "limit", "timeout", "interrupted")):
             _fold_job(summary, record, checks, walls)
+            summary["tokens"] += tokens
             if record.get("resume_of") is None and _record_text(record.get("session")):
                 started = _parse_timestamp(record.get("started"))
                 if started is not None:
                     starts.setdefault(record["session"], []).append(started)
+                    if record.get("kind") == "subagent":
+                        subagent_starts.setdefault(record["session"], []).append(started)
             if record["status"] == "done" and not _job_writes(record):
                 ratings = summary["used"].setdefault(_job_kind(record), dict.fromkeys((*USE_VERDICTS, "unrated"), 0))
                 ratings[uses.get(record["id"], "unrated")] += 1
     summary["model_auto_since"] = {m: auto_since[m] for m in summary["by_model"] if m in auto_since}
+    for session, times in handoffs.items():
+        summary["decisions"]["run"] += _count_runs(times, subagent_starts.get(session, ()))
     for times in starts.values():
         times.sort()
     for session, reminder in reminders:
