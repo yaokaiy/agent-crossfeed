@@ -163,9 +163,10 @@ ID if Codex reported it, even during the final workspace snapshot.
 If `CODEX_API_KEY` is set to a nonblank value, Codex may bill the job
 to that key. Crossfeed checks your ChatGPT plan quota. `quota` and
 `run --json` include the boolean `codex_api_key_set`, even on an unknown
-reading or a refused launch. Text runs warn on stderr before starting.
-In `auto`, Claude gets one billing notice per conversation, even when
-quota is unknown. You can also see the warning in `/crossfeed status`.
+reading or a refused launch. Text runs warn on stderr before
+launching Codex. When a quota probe detects the key, even with quota
+unknown, `/crossfeed status` shows a warning and `auto` notifies Claude
+once per conversation.
 
 Before starting or resuming a job, `run` checks Codex's quota. A window
 of 6 hours or less stops the launch at 90%. A longer window stops it at
@@ -176,8 +177,9 @@ A window counts until its reset. Without a reset it counts only on a
 reading at most 15 minutes old. A fresh refusal from Codex's app
 server stops the launch even when it reports no current windows. It gives
 no retry time and takes precedence over old session logs. A reached limit or spend control is a refusal.
-If ordinary usage is denied, available or unlimited credits still allow
-work unless one of those limits applies. A session log whose windows have
+If ordinary usage is denied and the account has available or unlimited
+credits, the denial alone does not stop a launch. Those limits and the stop
+percentages still apply. A session log whose windows have
 all reset never stops a launch. With no reading or one dated more than five minutes ahead, the quota guard allows the launch to continue through the remaining checks and prints a warning unless `--json` is set.
 
 If the guard refuses a review, report the work as unreviewed. The same
@@ -245,7 +247,8 @@ Codex supplies its longest window over six hours from the launch check
 wait for a cache lock or start a Claude probe.
 
 The report opens with the last reading for each weekly window. It is a
-lower bound on usage. A window can reset early. The report groups readings
+lower bound on usage. A window can reset early. Readings are captured at
+launch and appear once the job ends or the launch is stopped. The report groups readings
 in time order when consecutive reset times are within an hour. It skips
 unknown resets, readings taken after their own reset and windows last read
 before the report period.

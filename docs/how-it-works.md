@@ -37,9 +37,11 @@ flowchart TD
 
 In `auto`, crossfeed asks Claude to decide before the first command of each
 task whether to hand off substantial work worth a brief and a check.
-It need not wait for a reminder. Quick commands, small edits, design,
-user discussion and work requiring Claude-only tools stay with Claude.
-A requested Claude model, reserve notice or Codex stop takes precedence.
+It need not wait for a reminder. The prompt asks Claude to keep quick
+commands, small edits, design, user discussion and work requiring
+Claude-only tools for itself. A requested Claude model, reserve notice or
+Codex stop takes precedence. Eligible subagent calls still follow the
+routing rules below.
 
 Design and front-end judgment keywords select tier C and keep an eligible call on Claude.
 Other eligible briefs fall in tier B, including research, review and implementation
@@ -51,12 +53,13 @@ Without a reset time, the configured percentage applies. Crossfeed uses the tigh
 current window. A missing or stale Codex reading keeps the subagent call on Claude
 and suppresses hand-off reminders. The task-start rule stays in the prompt.
 `run` checks quota again and proceeds if it is unknown. An explicit refusal
-can stop a launch even without windows. Available or unlimited credits
-can cover denied ordinary usage unless Codex reports a limit or spend cap.
+can stop a launch even without windows. With available or unlimited
+credits, denied ordinary usage alone does not stop a launch. A reached limit,
+a spend cap or the stop percentage still does.
 
 When `CODEX_API_KEY` is nonblank, Codex may bill that key while crossfeed
-checks plan quota. Claude gets one warning per conversation
-in `auto`. You can see it in `/crossfeed status`.
+checks plan quota. When a quota probe detects the key, `/crossfeed status`
+shows a warning and `auto` notifies Claude once per conversation.
 
 By default a call is considered when it names no
 agent type or one of the general-purpose types (the `eligibleTypes`

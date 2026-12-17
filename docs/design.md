@@ -412,7 +412,7 @@ plugin.
   time, even if it has no windows or they have all reset. A session log whose
   windows have all reset does not stop a launch. A reached type or spend control means refusal.
   So does denied ordinary usage unless the account has credits or unlimited
-  credit. A refusal without windows takes precedence over session logs.
+  credit. The stop percentages below apply either way. A refusal without windows takes precedence over session logs.
   Any counted window of at most 360 minutes
   stops the launch at 90% used. Longer windows stop it at the rising stop
   from section 4, `fine(S + (100 - S) * (length - left) / length)` with
@@ -505,9 +505,10 @@ plugin.
   `PATH`, then `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
 - **Billing.** When `CODEX_API_KEY` is nonblank, Codex may bill jobs to that
   key even though the app server checks plan quota. `quota` reports only the boolean
-  `codex_api_key_set`. Text runs warn before launch. In auto mode Claude
-  gets one billing notice per conversation, first at the next prompt or
-  tool result, even without quota data. `/crossfeed status` also warns.
+  `codex_api_key_set`. Text runs warn before launching Codex. When a quota
+  probe detects the key, even without quota data, `/crossfeed status` warns
+  and auto mode gives Claude one billing notice per conversation, at the
+  next prompt or tool result.
 - **Quota.** `quota` asks `codex app-server` for the account's rate limits,
   with no model turn. If that fails it reads the last rate-limit event in
   the newest 8 Codex session logs and reports its age and the app server's

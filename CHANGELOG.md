@@ -4,7 +4,7 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.8.2 - 2026-12-17
 
 ### Added
 
@@ -19,7 +19,7 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
-- When Codex says the plan has no usage left, crossfeed stops launches even if the answer has no quota windows. An account with credits can still launch.
+- When Codex says the plan has no usage left, crossfeed stops launches even if the answer has no quota windows. With credits on the account, that answer alone does not stop a launch. Reached limits and the stop percentage still do.
 - Crossfeed recognizes workspace credit, quota and spend limits during a job.
 - First-delivery results count completed jobs only. Checks after unfinished jobs appear separately.
 

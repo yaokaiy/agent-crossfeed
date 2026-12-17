@@ -36,8 +36,9 @@ subscription plan, the Codex CLI 0.167 or later (logged in with
 `codex login`), Python 3.9 or later, and git. macOS and Linux are supported.
 
 If `CODEX_API_KEY` is nonblank, Codex may bill that key even though
-crossfeed checks your ChatGPT plan quota. Crossfeed warns Claude once per
-conversation in `auto` and shows the warning in `/crossfeed status`.
+crossfeed checks your ChatGPT plan quota. When a quota probe detects the
+key, `/crossfeed status` shows a warning and `auto` notifies Claude once
+per conversation.
 
 At the prompt of a Claude Code terminal session:
 
@@ -118,8 +119,8 @@ For model selection and how to request or resume an acceptance review, see the [
 ## Commands and options
 
 The report starts with the last reading in each weekly window. This is a
-lower bound on usage. A window can reset early. The report also shows how
-many completed writes had a check and separates checks after unfinished jobs.
+lower bound on usage. A window can reset early. A job's readings appear
+once it ends. The report also shows how many completed writes had a check and separates checks after unfinished jobs.
 
 Use `/crossfeed status` to check routing, `/crossfeed report` for the past seven days, and `/crossfeed off` to pause steering for this session. See the [commands](docs/reference.md#commands) and [configuration options](docs/reference.md#options) for details.
 
@@ -143,7 +144,7 @@ See the [Orca reference](docs/reference.md#orca-workers) for supported starts, d
 
 ## Status and limits
 
-Version 0.8.1 is an early release.
+Version 0.8.2 is an early release.
 
 - Hand-offs aim to make lockouts rarer and later. A before and after count
   is not in yet (see [Measured so far](docs/how-it-works.md#measured-so-far)), and what the
