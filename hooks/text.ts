@@ -79,13 +79,16 @@ export function denyText(a: { u?: number; F?: number; codexPercent?: number; com
   ].join('\n')
 }
 
+export const API_KEY_STATUS = 'CODEX_API_KEY is set. Codex jobs may be billed to that API key instead of the ChatGPT plan whose quota crossfeed shows.'
+export const API_KEY_NOTICE = `crossfeed: ${API_KEY_STATUS} Tell the user before the first hand-off in this conversation.`
+
 export function staticSection(script: string, codexStopPercent = DEFAULTS.codexStopPercent): string {
   const stop = stopFlag(codexStopPercent)
   return [
     '# crossfeed: handing work to Codex',
-    'This session can hand self-contained work to the Codex CLI, which runs on a separate subscription. crossfeed watches both quotas and tells you when to use it.',
+    'This session can hand self-contained work to the Codex CLI, which runs on a separate subscription. crossfeed watches both quotas and refuses a launch when Codex has no room.',
     '- When a subagent call is refused with a message that starts with "crossfeed:", run the command in that message. Do not retry the subagent.',
-    '- When a crossfeed notice recommends a hand-off, decide at the start of each task, before your first command: if its core is execution with a result you can check (run the tests and fix until they pass, a change across several files, three or more dependent shell steps, a search or data analysis over many files), write a full brief and run it on Codex. Keep talking with the user, design, architecture and UX decisions, steps that need tools only you have, and edits under about 20 lines for yourself.',
+    '- Before your first command on each task, decide whether its core belongs on Codex. Do not wait for a reminder. Hand over substantial, self-contained execution that is worth writing a brief for and has a result you can check (run the tests and fix until they pass, a change across several files, a search or data analysis over many files): write a full brief and run it on Codex. Keep for yourself: talking with the user, design, architecture and UX decisions, steps that need tools only you have, work that takes a few quick commands, and edits under about 20 lines. A Claude model the user asked for, a reserve notice and a Codex stop take precedence.',
     '- Pass --stakes important when the owner says the work matters, its result will be published, or the work is hard to undo.',
     '- Launch heavy workflows one at a time while hand-offs are on.',
     `- Start a job as a background Bash command: \`python3 -I ${shellQuote(script)} run --kind task|review|research [--write]${stop}\` with the brief on stdin. \`task\` is execution; \`review\` and \`research\` are judgment, and crossfeed selects the model and effort from the role and stakes. You are notified when it exits. Never poll, sleep, or read its output early.`,
@@ -93,7 +96,7 @@ export function staticSection(script: string, codexStopPercent = DEFAULTS.codexS
     `- Start an acceptance review with \`--kind review --artifact <id>\` and check its fixes with \`run --kind review --resume <job>${stop}\`. For other follow-up work, use \`run --resume <job>${stop}\` with the new instructions.`,
     '- While a write job runs, do not edit files in its directory.',
     `- A Codex result is a claim. Check it before you report it: after a write job, read the change list and run the check as \`python3 -I ${shellQuote(script)} check <job> -- <command>\`; after a read job that succeeded, verify its claims and record whether you used it as \`python3 -I ${shellQuote(script)} used <job> <yes|partly|no>\`.`,
-    "- Exit code 75 means Codex is out of quota or at crossfeed's stop. For a review, the review did not run. Report it as not reviewed and rerun after the printed time. Do not review it yourself. For other jobs, do the work yourself.",
+    "- Exit code 75 means Codex is out of quota or at crossfeed's stop. For a review, the review did not run. Report it as not reviewed and rerun after the printed retry time, or after the Codex reset if no time is known. Do not review it yourself. For other jobs, do the work yourself.",
     '- Exit code 127 means the codex CLI was not found: do the work yourself and tell the user.',
   ].join('\n')
 }

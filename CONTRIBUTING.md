@@ -33,8 +33,9 @@ Clone the repository and run `make test`.
 3. **A broken hook never blocks work.** A hook that throws logs the failure
    and lets the original event continue.
 4. **Unknown is not free capacity.** Without a usable Codex reading the
-   plugin hands nothing off and sends no hand-off advice. Standalone `run`
-   proceeds on unknown quota, and Codex still refuses at its own limit.
+   plugin skips redirection and hand-off reminders. The task-start rule
+   stays in the system prompt. `run` checks quota at launch and proceeds on
+   unknown quota. Codex still refuses at its own limit.
 5. **Live numbers stay out of the system-prompt section.** Switching to
    or from `off` changes the next composed prompt and may cause a cache miss.
 6. **Tests start from inputs.** Cover empty, missing and zero-length values,

@@ -52,34 +52,35 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-async function readCodex($: EngineInterface, script: string): Promise<{ reading?: CodexReading; problem?: string; at?: number }> {
+async function readCodex($: EngineInterface, script: string): Promise<{ reading?: CodexReading; problem?: string; at?: number; apiKeySet?: boolean }> {
   try {
     const result = await $.process.run(['python3', '-I', script, 'quota'], { timeoutMs: 15000 })
     if (result.exitCode !== 0) return { problem: shortProblem(`quota probe exited with code ${result.exitCode}`) }
     if (result.isStdoutTruncated) return { problem: 'quota probe output was truncated' }
     let value: unknown
     try { value = JSON.parse(result.stdout) } catch { return { problem: 'quota probe returned invalid JSON' } }
+    const apiKeySet = isRecord(value) && value.codex_api_key_set === true
     const problem = isRecord(value) ? shortProblem(value.app_server_error) : undefined
     if (isRecord(value) && value.source === 'none') {
-      return { problem: problem ?? shortProblem(value.error) ?? 'quota probe returned no reading' }
+      return { apiKeySet, problem: problem ?? shortProblem(value.error) ?? 'quota probe returned no reading' }
     }
     if (!isRecord(value) || (value.source !== 'app-server' && value.source !== 'log') ||
-        value.error !== null || typeof value.limit_reached !== 'boolean' || !Array.isArray(value.windows)) return { problem: problem ?? 'quota probe returned invalid data' }
+        value.error !== null || typeof value.limit_reached !== 'boolean' || !Array.isArray(value.windows)) return { apiKeySet, problem: problem ?? 'quota probe returned invalid data' }
     const windows: CodexReading['windows'] = []
     for (const window of value.windows) {
       if (!isRecord(window) || typeof window.minutes !== 'number' || !Number.isFinite(window.minutes) || window.minutes <= 0 ||
-          typeof window.used_percent !== 'number' || !Number.isFinite(window.used_percent)) return { problem: problem ?? 'quota probe returned an invalid window' }
+          typeof window.used_percent !== 'number' || !Number.isFinite(window.used_percent)) return { apiKeySet, problem: problem ?? 'quota probe returned an invalid window' }
       const reset = window.resets_at
-      if (reset !== null && reset !== undefined && (typeof reset !== 'number' || !Number.isFinite(reset * 1000) || Math.abs(reset * 1000) > 8640000000000000)) return { problem: problem ?? 'quota probe returned an invalid reset time' }
+      if (reset !== null && reset !== undefined && (typeof reset !== 'number' || !Number.isFinite(reset * 1000) || Math.abs(reset * 1000) > 8640000000000000)) return { apiKeySet, problem: problem ?? 'quota probe returned an invalid reset time' }
       windows.push({ minutes: window.minutes, usedPercent: window.used_percent, resetsAt: typeof reset === 'number' ? reset * 1000 : undefined })
     }
     // An unknown age is not a fresh reading. A log stamped slightly ahead of this clock counts as now.
     const age = value.age_s
-    if (typeof age !== 'number' || !Number.isFinite(age) || age < -300) return { problem: problem ?? 'quota probe returned an invalid age' }
+    if (typeof age !== 'number' || !Number.isFinite(age) || age < -300) return { apiKeySet, problem: problem ?? 'quota probe returned an invalid age' }
     const at = await clock($)
     const readAt = at - Math.max(0, age) * 1000
-    if (!Number.isFinite(readAt)) return { problem: problem ?? 'quota probe returned an invalid age' }
-    return { reading: { windows, limitReached: value.limit_reached, readAt }, problem, at }
+    if (!Number.isFinite(readAt)) return { apiKeySet, problem: problem ?? 'quota probe returned an invalid age' }
+    return { reading: { windows, limitReached: value.limit_reached, readAt }, problem, at, apiKeySet }
   } catch (error) {
     return { problem: shortProblem(`quota probe failed: ${String(error)}`) }
   }
@@ -125,7 +126,7 @@ async function refreshReadings(
   $: EngineInterface, core: Core, script: string, now: number, due: { codex: boolean; usage: boolean },
 ): Promise<void> {
   await Promise.all([
-    due.codex ? readCodex($, script).then(quota => core.setCodex(quota.reading, quota.problem, quota.at ?? now)) : undefined,
+    due.codex ? readCodex($, script).then(quota => core.setCodex(quota.reading, quota.problem, quota.at ?? now, quota.apiKeySet)) : undefined,
     due.usage ? readUsage($, script, false).then(usage => core.setUsage(usage.reading, usage.problem, usage.at ?? now)) : undefined,
   ])
 }
@@ -387,11 +388,11 @@ export const register: Register = (on, options) => {
     lastUsageProbeAt = -Infinity
     if (config.mode !== 'off') { lastProbeAt = now; lastUsageProbeAt = now }
     const [quota, lockout, usage] = await Promise.all([
-      config.mode === 'off' ? Promise.resolve({ reading: undefined, problem: undefined, at: undefined }) : readCodex($, script),
+      config.mode === 'off' ? Promise.resolve({ reading: undefined, problem: undefined, at: undefined, apiKeySet: false }) : readCodex($, script),
       readLockout($, script),
       config.mode === 'off' ? Promise.resolve({ reading: undefined, problem: undefined, at: undefined }) : readUsage($, script, false),
     ])
-    core.setCodex(quota.reading, quota.problem, quota.at ?? now)
+    core.setCodex(quota.reading, quota.problem, quota.at ?? now, quota.apiKeySet)
     core.setLockout(lockout)
     const usageAsk = ++usageAsked
     const reading = claudeReading((await $.session.usage()).rateLimits)
@@ -584,6 +585,9 @@ export const register: Register = (on, options) => {
     if (args === 'auto' || args === 'always' || args === 'off') {
       mode = args === 'off' ? 'off' : 'auto'
       core.setMode(mode)
+      if (mode === 'auto' && lastProbeAt === -Infinity) {
+        await refreshReadings($, core, script, now, { codex: needsCodex(now), usage: false })
+      }
       await showStatus($, core, now)
       return { text: `crossfeed mode: ${mode} (this session)` }
     }

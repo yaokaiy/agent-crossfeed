@@ -210,6 +210,18 @@ def _usage_failure(problem):
     return {"source": "none", "buckets": [], "error": " ".join(str(problem).splitlines())}
 
 
+def _valid_usage_window(window):
+    return (isinstance(window, dict) and window.get("status") == "read" and _finite_number(window.get("percentUsed"))
+            and "resetsAt" in window and (window["resetsAt"] is None or _finite_number(window["resetsAt"])))
+
+
+def _valid_bucket(bucket):
+    return (isinstance(bucket, dict) and _record_text(bucket.get("label")) and bucket["label"].strip()
+            and bucket.get("family") in (*MODEL_FAMILIES, None)
+            and _finite_number(bucket.get("used_percent")) and bucket["used_percent"] >= 0
+            and (bucket.get("resets_at") is None or type(bucket["resets_at"]) is int))
+
+
 def _valid_admission(admission):
     if not isinstance(admission, dict):
         return False
@@ -219,55 +231,53 @@ def _valid_admission(admission):
         return False
     for key in ("fiveHour", "sevenDay"):
         window = admission.get(key)
-        if not isinstance(window, dict):
-            return False
-        if window.get("status") == "absent":
+        if isinstance(window, dict) and window.get("status") == "absent":
             continue
-        if (window.get("status") != "read" or not _finite_number(window.get("percentUsed"))
-                or "resetsAt" not in window
-                or (window["resetsAt"] is not None and not _finite_number(window["resetsAt"]))):
+        if not _valid_usage_window(window):
             return False
     return True
 
 
-def _cached_claude_usage(path, now, for_admission):
+def _usage_cache_file(path):
     try:
-        cached = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(cached, dict) or not _finite_number(cached.get("read_at")):
-            return None
-        result = cached.get("result")
-        if not isinstance(result, dict) or result.get("source") not in ("usage", "none"):
-            return None
-        buckets = result.get("buckets")
-        if not isinstance(buckets, list):
-            return None
-        if result["source"] == "none":
-            if buckets or not isinstance(result.get("error"), str) or not result["error"].strip():
-                return None
-            if len(result["error"].splitlines()) != 1:
-                return None
-        elif result.get("error") is not None:
-            return None
-        for bucket in buckets:
-            if (not isinstance(bucket, dict) or not isinstance(bucket.get("label"), str)
-                    or not bucket["label"].strip() or bucket.get("family") not in (*MODEL_FAMILIES, None)
-                    or not _finite_number(bucket.get("used_percent")) or bucket["used_percent"] < 0
-                    or (bucket.get("resets_at") is not None and type(bucket["resets_at"]) is not int)
-                    or (for_admission and not {"family", "resets_at"}.issubset(bucket))):
-                return None
-            if bucket.get("resets_at") is not None and bucket["resets_at"] <= now:
-                return None
-        age = now - cached["read_at"]
-        success = result["source"] == "usage"
-        if for_admission:
-            if not _valid_admission(cached.get("admission")):
-                return None
-            success = cached["admission"]["status"] == "read"
-        if 0 <= age < (300 if success else 60):
-            return cached
-    except (OSError, ValueError, UnicodeError):
+        if path.is_file():
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and _finite_number(cached.get("read_at")):
+                return cached
+    except (OSError, ValueError, RecursionError):
         pass
     return None
+
+
+def _cached_claude_usage(path, now, for_admission):
+    cached = _usage_cache_file(path)
+    if cached is None:
+        return None
+    result = cached.get("result")
+    if not isinstance(result, dict) or result.get("source") not in ("usage", "none"):
+        return None
+    buckets = result.get("buckets")
+    if not isinstance(buckets, list):
+        return None
+    if result["source"] == "none":
+        if buckets or not isinstance(result.get("error"), str) or not result["error"].strip():
+            return None
+        if len(result["error"].splitlines()) != 1:
+            return None
+    elif result.get("error") is not None:
+        return None
+    for bucket in buckets:
+        if not _valid_bucket(bucket) or (for_admission and not {"family", "resets_at"}.issubset(bucket)):
+            return None
+        if bucket.get("resets_at") is not None and bucket["resets_at"] <= now:
+            return None
+    age = now - cached["read_at"]
+    success = result["source"] == "usage"
+    if for_admission:
+        if not _valid_admission(cached.get("admission")):
+            return None
+        success = cached["admission"]["status"] == "read"
+    return cached if 0 <= age < (300 if success else 60) else None
 
 
 def _read_usage_envelope(fresh=False, timeout_s=20.0, for_admission=False):
@@ -504,13 +514,18 @@ def parse_rate_limits(obj: dict) -> list:
     return windows
 
 
-def _quota_result(source, limits, age_s):
+def _quota_result(source, limits, age_s, ordinary_allowed=None):
+    limits = limits if isinstance(limits, dict) else {}
     windows = parse_rate_limits(limits)
-    if not windows:
+    credits = limits.get("credits")
+    usable = isinstance(credits, dict) and (credits.get("hasCredits") is True or credits.get("unlimited") is True)
+    refused = (limits.get("rateLimitReachedType") is not None or limits.get("spendControlReached") is True
+               or (ordinary_allowed is False and not usable))
+    if not windows and not (source == "app-server" and refused):
         raise ValueError("no usable rate-limit windows")
     return {
         "source": source, "age_s": round(age_s),
-        "limit_reached": limits.get("rateLimitReachedType") is not None,
+        "limit_reached": refused,
         "error": None, "windows": windows, "app_server_error": None,
     }
 
@@ -620,7 +635,7 @@ def _app_server_quota(codex_bin, timeout_s, models=None, cwd=None):
                     raise
                 if models is not None:
                     models.read(child, selector)
-                return _quota_result("app-server", result.get("rateLimits"), 0)
+                return _quota_result("app-server", result.get("rateLimits"), 0, result.get("ordinaryUsageAllowed"))
         except (OSError, ValueError) as error:
             stderr.seek(0, os.SEEK_END)
             stderr.seek(max(0, stderr.tell() - 4096))
@@ -764,7 +779,10 @@ def _account_event(event, record, errors, edited):
 
 
 def is_usage_limit(errors: list) -> bool:
-    return any("hit your usage limit" in message.lower() for message in errors)
+    phrases = ("hit your usage limit", "your workspace is out of credits", "you hit your spend cap set ",
+               "quota exceeded. check your plan and billing details", "your api key has reached its spend limit",
+               "your api project has reached its spend limit", "your api organization has reached its spend limit")
+    return any(phrase in line for line in map(str.lower, errors) for phrase in phrases)
 
 
 def _signal_group(pid, signum):
@@ -1387,12 +1405,16 @@ def _finish_job(job_dir, record):
         _write_ledger(ledger, record)
 
 
-def _print_run_json(status, exit_code, job_dir=None, result="", change_list=None, error=None, until=None):
+def _codex_api_key_set():
+    return bool(os.environ.get("CODEX_API_KEY", "").strip())
+
+
+def _print_run_json(status, exit_code, job_dir=None, result="", change_list=None, error=None, until=None, truncated=False):
     response = {
         "id": job_dir.name if job_dir is not None else None,
         "status": status, "exit": exit_code,
         "result_path": os.path.abspath(job_dir / "result.md") if job_dir is not None else None,
-        "result": result, "codex_edited": [],
+        "result": result, "truncated": truncated, "codex_edited": [], "codex_api_key_set": _codex_api_key_set(),
     }
     if change_list is not None:
         response.update(change_list)
@@ -1421,7 +1443,7 @@ def _run_allocated_job(args, job_dir, now, brief, role, resume_thread, interrupt
         "sandbox": "workspace-write" if args.write else "read-only",
         "worktree": args.worktree, "effort": args.effort, "model": args.model,
         "stakes": args.stakes, "effort_source": args.effort_source, "owner_ok": args.owner_ok,
-        "model_source": args.model_source, "cause": args.cause,
+        "model_source": args.model_source, "cause": args.cause, "readings": args.readings,
         "started": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), "wall_s": 0,
         "status": "running", "exit": None,
         "tokens": {"input": 0, "cached": 0, "output": 0, "reasoning": 0},
@@ -1506,7 +1528,7 @@ def _run_allocated_job(args, job_dir, now, brief, role, resume_thread, interrupt
     if args.json:
         refused = not launch["started"] and record["status"] != "interrupted"
         status = "not-started" if refused else record["status"]
-        return _print_run_json(status, record["exit"], job_dir, capped[0], change_list,
+        return _print_run_json(status, record["exit"], job_dir, capped[0], change_list, truncated=capped[1],
                                error="\n".join(errors) if refused and errors else review_guidance, until=until)
     tokens = _token_growth(record, args.thread_totals)
     _print_job(record, tokens, job_dir, capped, errors, args.timeout, change_list, unavailable_reason, error_events,
@@ -1601,9 +1623,42 @@ def _bucket_state(used, read_at, now, reset, seven_day_reset):
     return "ahead" if used >= 80 or (line is not None and used >= line + 5) else "ok"
 
 
+def _weekly_window(windows):
+    return max((w for w in windows if w["minutes"] > 360), key=lambda w: w["minutes"], default=None)
+
+
 def _weekly_percent(windows):
-    weekly = max((w for w in windows if w["minutes"] > 360), key=lambda w: w["minutes"], default=None)
+    weekly = _weekly_window(windows)
     return weekly["used_percent"] if weekly else None
+
+
+def _launch_readings(quota, now):
+    readings = []
+    weekly = _weekly_window(quota["windows"])
+    if weekly and quota["source"] != "none" and quota["age_s"] >= -300:
+        readings.append({"limit": "Codex", "used_percent": weekly["used_percent"], "resets_at": weekly["resets_at"],
+                         "read_at": now - quota["age_s"], "source": quota["source"]})
+
+    # Historical observations need neither the freshness check nor the probe lock.
+    cached = _usage_cache_file(home() / "claude-usage.json")
+    if cached is None or cached["read_at"] > now + 300:
+        return readings
+    admission = cached.get("admission")
+    if isinstance(admission, dict) and admission.get("status") == "read":
+        week = admission.get("sevenDay")
+        if _valid_usage_window(week) and week["percentUsed"] >= 0:
+            reset = week["resetsAt"]
+            readings.append({"limit": "Claude 7-day", "used_percent": week["percentUsed"],
+                             "resets_at": reset / 1000 if reset is not None else None,
+                             "read_at": cached["read_at"], "source": "usage"})
+    result = cached.get("result")
+    if (isinstance(result, dict) and result.get("source") == "usage" and result.get("error") is None
+            and isinstance(result.get("buckets"), list)):
+        for bucket in result["buckets"]:
+            if _valid_bucket(bucket):
+                readings.append({"limit": "Claude " + bucket["label"], "used_percent": bucket["used_percent"],
+                                 "resets_at": bucket.get("resets_at"), "read_at": cached["read_at"], "source": "usage"})
+    return readings
 
 
 def _retry_time(lifts):
@@ -1633,7 +1688,7 @@ def _first_pass(passes, now, end):
 
 
 def _stopping_windows(windows, limit_reached, stop, now):
-    if limit_reached and windows:
+    if limit_reached:
         return "Codex reported its limit", None
     reason = None
     lifts = []
@@ -1669,7 +1724,9 @@ def _quota_stop(quota, stop, now):
         reset = window.get("resets_at")
         if (reset is None and fresh) or (reset is not None and reset > now):
             windows.append(window)
-    reason, retry = _stopping_windows(windows, fresh and quota["limit_reached"], stop, now)
+    # The app server's refusal is current whatever its windows say. One in an old log ends with its windows.
+    refused = fresh and quota["limit_reached"] and (quota["source"] == "app-server" or bool(windows))
+    reason, retry = _stopping_windows(windows, refused, stop, now)
     return {"unknown": False, "reason": reason, "retry": retry, "weekly": _weekly_percent(windows)}
 
 
@@ -1701,7 +1758,7 @@ def _launch_stopped(args, quota, now):
     append_ledger({"type": "stop", "session": args.session or None, "kind": args.kind,
                    "artifact": args.artifact, "brief_file": args.brief_file, "dir": args.dir, "until": until,
                    "resume_of": args.resume, "reason": reason,
-                   "codex_weekly": guard["weekly"]})
+                   "codex_weekly": guard["weekly"], "readings": args.readings})
     advice = _deferred_review(until) if args.kind == "review" else "Do this work yourself."
     return "not started: {}. {}".format(reason, advice), until
 
@@ -1784,6 +1841,7 @@ def _run(args) -> int:
         models = _ModelList() if args.resume is None else None
         quota = read_quota(models=models, cwd=args.dir)
         now = datetime.datetime.now(datetime.timezone.utc)
+        args.readings = _launch_readings(quota, now.timestamp())
         refusal = _launch_stopped(args, quota, now.timestamp())
         if refusal is not None:
             return not_started(75, *refusal)
@@ -1791,6 +1849,9 @@ def _run(args) -> int:
             _resolve_model(args, models, notice=not args.json)
         with _job_interrupts() as interrupted:
             job_dir = _allocate_run(args, now)
+            if not args.json and _codex_api_key_set():
+                print("crossfeed: CODEX_API_KEY is set, so Codex may bill this job to that API key "
+                      "instead of your ChatGPT plan. The quota crossfeed checks is the plan's.", file=sys.stderr)
             return _run_allocated_job(args, job_dir, now, brief, role, resume_thread, interrupted, launch)
     except ValueError as error:
         return not_started(2, str(error))
@@ -2242,7 +2303,7 @@ def _decision_record(data):
     return record
 
 
-COUNTED_NUDGES = ("balance-on", "balance-off", "stretch", "context")
+COUNTED_NUDGES = ("stretch", "context")
 
 
 def _nudge_int(data, field, minimum):
@@ -2264,18 +2325,17 @@ def _nudge_record(data):
         if tier != 200000:
             raise ValueError("invalid context tier")
         return dict(row, tier=tier, context=_nudge_int(data, "context", 0))
-    if kind not in ("balance-on", "balance-off", "stretch"):
+    if kind != "stretch":
         raise ValueError("unknown nudge kind")
     reasons = data.get("reasons")
     if not isinstance(reasons, list) or not all(isinstance(reason, str) for reason in reasons):
         raise ValueError("nudge reasons must be a list of strings")
     if "calls" not in data or (data["calls"] is not None and type(data["calls"]) is not int):
         raise ValueError("nudge calls must be an integer or null")
-    if kind == "stretch":
-        if "context" in data:
-            row["context"] = None if data["context"] is None else _nudge_int(data, "context", 0)
-        if "seq" in data:
-            row["seq"] = _nudge_int(data, "seq", 1)
+    if "context" in data:
+        row["context"] = None if data["context"] is None else _nudge_int(data, "context", 0)
+    if "seq" in data:
+        row["seq"] = _nudge_int(data, "seq", 1)
     return dict(row, reasons=reasons, calls=data["calls"])
 
 
@@ -2642,11 +2702,6 @@ def _job_kind(record):
 
 def _fold_job(summary, record, checks, walls):
     summary["jobs"] += 1
-    if record.get("resume_of") is None:
-        cause = record.get("cause")
-        summary["limit_jobs"] += int(cause == "limit")
-        summary["account_week_jobs"] += int(cause == "account-week")
-        summary["codex_surplus_jobs"] += int(cause == "codex-surplus")
     model = record.get("model")
     if not isinstance(model, str) or not model:
         model = "Codex default"
@@ -2654,10 +2709,15 @@ def _fold_job(summary, record, checks, walls):
     by_model[model] = by_model.get(model, 0) + 1
     summary["by_status"][record["status"]] += 1
     verdict = checks.get(record["id"])
-    if verdict is None:
-        summary["unchecked"] += 1
-    counts = summary["by_kind"].setdefault(_job_kind(record), {"jobs": 0, "checked": 0, "passed": 0})
+    kind = _job_kind(record)
+    counts = summary["by_kind"].setdefault(kind, {"jobs": 0, "checked": 0, "passed": 0})
     counts["jobs"] += 1
+    if record["status"] != "done":
+        counts = summary["unfinished_checks"]
+    elif _job_writes(record):
+        writes = summary["writes"].setdefault(kind, {"done": 0, "checked": 0})
+        writes["done"] += 1
+        writes["checked"] += int(verdict is not None)
     counts["checked"] += int(verdict is not None)
     counts["passed"] += int(verdict == "pass")
     wall = record.get("wall_s")
@@ -2678,6 +2738,47 @@ def _legacy_background_evidence(record):
     return False
 
 
+def _weekly_limits(records, since):
+    samples = {}
+    for row in records:
+        if not isinstance(row, dict) or row.get("type") not in ("job", "stop"):
+            continue
+        readings = row.get("readings")
+        if not isinstance(readings, list):
+            continue
+        for reading in readings:
+            if not isinstance(reading, dict):
+                continue
+            limit = reading.get("limit")
+            if (not _record_text(limit) or not limit.strip() or len(limit.splitlines()) != 1
+                    or not _record_text(reading.get("source"))
+                    or not _finite_number(reading.get("used_percent")) or reading["used_percent"] < 0
+                    or not _finite_number(reading.get("read_at")) or not _finite_number(reading.get("resets_at"))):
+                continue
+            # A value read after its own reset says nothing about the window that ended.
+            if reading["read_at"] > reading["resets_at"]:
+                continue
+            try:
+                datetime.datetime.fromtimestamp(reading["read_at"], datetime.timezone.utc)
+                datetime.datetime.fromtimestamp(reading["resets_at"], datetime.timezone.utc)
+            except (ValueError, OverflowError, OSError):
+                continue
+            samples.setdefault(limit, []).append({k: reading[k] for k in ("used_percent", "resets_at", "read_at")})
+
+    result = {"Codex": [], "Claude 7-day": []}
+    for limit, readings in samples.items():
+        windows = []
+        for reading in sorted(readings, key=lambda r: r["read_at"]):
+            if windows and abs(reading["resets_at"] - windows[-1]["resets_at"]) <= 3600:
+                windows[-1] = reading
+            else:
+                windows.append(reading)
+        recent = [window for window in windows if window["read_at"] >= since]
+        if recent:
+            result[limit] = recent
+    return result
+
+
 def fold(records: list, since: datetime.datetime) -> dict:
     """Summarize activity since the cutoff using first checks and latest use verdicts."""
     if since.tzinfo is None:
@@ -2686,8 +2787,10 @@ def fold(records: list, since: datetime.datetime) -> dict:
         "lockouts": 0, "locked_s": 0, "unknown_resets": 0, "jobs": 0,
         "by_status": {"done": 0, "failed": 0, "limit": 0, "timeout": 0, "interrupted": 0},
         "by_kind": {kind: {"jobs": 0, "checked": 0, "passed": 0} for kind in JOB_KINDS},
-        "tokens": 0, "median_wall_s": None, "unchecked": 0,
-        "limit_jobs": 0, "account_week_jobs": 0, "codex_surplus_jobs": 0,
+        "tokens": 0, "median_wall_s": None,
+        "weekly_limits": _weekly_limits(records, since.timestamp()),
+        "writes": {kind: {"done": 0, "checked": 0} for kind in JOB_KINDS},
+        "unfinished_checks": {"checked": 0, "passed": 0},
         "by_model": {}, "stops": dict.fromkeys(JOB_KINDS, 0), "stretch_followed": 0, "nudges": dict.fromkeys(COUNTED_NUDGES, 0),
         "spawns": None, "breaker": None, "admissions": {},
         "decisions": {"total": 0, "ineligible": 0, "handed_off": 0, "run": 0, "stayed": 0},
@@ -2783,6 +2886,24 @@ def fold(records: list, since: datetime.datetime) -> dict:
     return summary
 
 
+def _weekly_text(limits, now):
+    for limit, windows in limits.items():
+        entries = []
+        for window in windows:
+            reset, read = window["resets_at"], window["read_at"]
+            due = datetime.datetime.fromtimestamp(reset, datetime.timezone.utc).strftime("%m-%d %H:%M UTC")
+            used = str(window["used_percent"]).removesuffix(".0")
+            if reset <= now:
+                timing = "last read {:.1f} h before the reset due {}".format((reset - read) / 3600, due)
+            else:
+                age = max(0, now - read)
+                elapsed = "{} min".format(int(age // 60)) if age < 3600 else "{:.1f} h".format(age / 3600)
+                timing = "read {} ago, reset due {}".format(elapsed, due)
+            entries.append("{}% used, {}".format(used, timing))
+        label = "Codex weekly" if limit == "Codex" else limit
+        yield "{}: {}".format(label, "; ".join(entries) or "no reading")
+
+
 def _report_text(summary, days):
     hours, minutes = divmod(summary["locked_s"] // 60, 60)
     median = summary["median_wall_s"]
@@ -2797,6 +2918,8 @@ def _report_text(summary, days):
                        for model, count in sorted(summary["by_model"].items()))
     checks = ", ".join("{} {}/{}".format(kind, counts["passed"], counts["checked"])
                        for kind, counts in summary["by_kind"].items())
+    writes = ", ".join("{} {}/{}".format(kind, counts["checked"], counts["done"])
+                       for kind, counts in summary["writes"].items())
     ratings = "; ".join("{} (yes {yes}, partly {partly}, no {no}, not rated {unrated})".format(kind, **counts)
                         for kind, counts in summary["used"].items())
     stops = ", ".join("{} {}".format(kind, count) for kind, count in summary["stops"].items())
@@ -2819,10 +2942,9 @@ def _report_text(summary, days):
         background.append("admissions: " + ", ".join(hosts))
     return "\n".join([
         "crossfeed report, last {} days".format(days),
+        *_weekly_text(summary["weekly_limits"], time.time()),
         "lockouts: {}; locked: {}h{:02d}m; unknown resets: {}".format(
             summary["lockouts"], hours, minutes, summary["unknown_resets"]),
-        "jobs handed off because of: model limit {limit_jobs}, account week {account_week_jobs}, "
-        "Codex surplus {codex_surplus_jobs}".format(**summary),
         "subagent calls: {total}; not eligible: {ineligible}; handed to Codex: {handed_off} (run: {run}); "
         "stayed on Claude: {stayed}".format(**summary["decisions"]),
         *background,
@@ -2831,10 +2953,12 @@ def _report_text(summary, days):
             statuses["interrupted"], summary["tokens"], median_text),
         "jobs by model: " + (models or "none"),
         "launches stopped at the Codex stop: " + stops,
-        "nudges: balance on {balance-on}, balance off {balance-off}, stretch {stretch}, context {context}".format(**summary["nudges"]),
+        "nudges: stretch {stretch}, context {context}".format(**summary["nudges"]),
         "stretch reminders followed by a fresh Codex job from the same session within 10 minutes: {} of {}".format(
             summary["stretch_followed"], summary["nudges"]["stretch"]),
-        "first-delivery checks: {}; unchecked: {}".format(checks, summary["unchecked"]),
+        "completed write jobs with a check: " + writes,
+        "first-delivery checks: {}; checks after unfinished jobs: {passed}/{checked}".format(
+            checks, **summary["unfinished_checks"]),
         "read job results used: " + ratings,
     ])
 
@@ -2918,7 +3042,9 @@ def main(argv) -> int:
     if args.command == "run":
         return _run(args)
     if args.command == "quota":
-        print(json.dumps(read_quota(timeout_s=args.timeout), ensure_ascii=False))
+        quota = read_quota(timeout_s=args.timeout)
+        quota["codex_api_key_set"] = _codex_api_key_set()
+        print(json.dumps(quota, ensure_ascii=False))
         return 0
     try:
         return args.handler(args)

@@ -61,6 +61,7 @@ class CrossfeedCase(unittest.TestCase):
             if executable:
                 (self.bin / program).symlink_to(executable)
         self.env = os.environ.copy()
+        self.env.pop("CODEX_API_KEY", None)
         self.env.pop("CROSSFEED_CODEX", None)
         self.env.pop("CROSSFEED_EXECUTION_MODEL", None)
         self.env.pop("CROSSFEED_JUDGMENT_MODEL", None)

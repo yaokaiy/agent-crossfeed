@@ -4,6 +4,33 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- Crossfeed warns when Codex may bill `CODEX_API_KEY`. `quota` and `run --json` include `codex_api_key_set`.
+- `report` shows the last reading per weekly window and how many completed writes had a check.
+- `run --json` reports `truncated` when it cuts the result preview.
+
+### Changed
+
+- Crossfeed asks Claude to decide on a hand-off before the first command of each task, without waiting for a reminder.
+- Pressure now reflects only Claude’s five-hour usage.
+
+### Fixed
+
+- When Codex says the plan has no usage left, crossfeed stops launches even if the answer has no quota windows. An account with credits can still launch.
+- Crossfeed recognizes workspace credit, quota and spend limits during a job.
+- First-delivery results count completed jobs only. Checks after unfinished jobs appear separately.
+
+### Removed
+
+- The report drops historical cause and balance counts and the combined unchecked count.
+
+### Upgrade
+
+Update `report --json` readers to drop `limit_jobs`, `account_week_jobs`, `codex_surplus_jobs`, `unchecked`, `nudges.balance-on` and `nudges.balance-off`. Use `writes` and `unfinished_checks` for check coverage. Old ledgers need no migration.
+
 ## 0.8.1 - 2026-12-16
 
 ### Fixed

@@ -864,7 +864,7 @@ test('startup reads Claude usage once alongside Codex quota with the contracted 
   expect(world.processes.filter(p => p.argv[3] === 'quota').length).toBe(1)
   expect(world.statuses[0]?.includes('fable wk 62% ahead')).toBe(true)
   const section = (await $.prompt.compose(COMPOSE)).sections[1]?.text ?? ''
-  expect(section.includes('When a crossfeed notice recommends a hand-off')).toBe(true)
+  expect(section.includes('Before your first command on each task')).toBe(true)
 })
 
 test('a model limit leaves the Agent decision and the spawned model alone', async ($, on) => {
@@ -1301,7 +1301,7 @@ test('off suppresses the static section on each compose and auto restores the sa
   expect((await $.prompt.compose(COMPOSE)).sections).toEqual(engine)
   await command($, 'auto')
   const active = await $.prompt.compose(COMPOSE)
-  expect(active.sections[1]?.text.includes('before your first command')).toBe(true)
+  expect(active.sections[1]?.text.includes('Before your first command')).toBe(true)
   await command($, 'always')
   expect(await $.prompt.compose(COMPOSE)).toEqual(active)
   await command($, 'off')
@@ -1600,6 +1600,37 @@ const BASH = { tool: 'Bash' as const, command: 'true' }
 const PROMPT = { text: 'Continue', origin: ORIGIN, wait: false }
 const PRESSURE_85 = 'crossfeed: Claude 5h 85%; pressure 0.5. Hand self-contained implementation, research and review work to Codex when it has headroom.'
 const LIMIT_62 = 'crossfeed: Fable weekly 62% used; an even pace would be 36% (resets 2026-11-21 20:00 UTC). Keep planning, decisions and review here; hand self-contained execution to Codex.'
+
+for (const flag of [undefined, 'true', false, true]) {
+  test(`billing flag ${typeof flag} ${flag} without usable quota`, async ($, on) => {
+    const world = setup(on)
+    world.quota = processResult(JSON.stringify({ ...QUOTA, source: 'none', windows: [], codex_api_key_set: flag }))
+    await start($)
+    const status = (await command($, 'status')).text ?? ''
+    expect(status.includes('CODEX_API_KEY')).toBe(flag === true)
+    const first = await $.prompt.submit(PROMPT)
+    expect((first.context ?? []).some(line => line.includes('CODEX_API_KEY'))).toBe(flag === true)
+    expect((await $.prompt.submit(PROMPT)).context ?? []).toEqual([])
+  })
+}
+
+test('turning auto on before the first probe warns on the next tool result', { options: { mode: 'off' } }, async ($, on) => {
+  const world = setup(on)
+  world.quota = processResult(JSON.stringify({ ...QUOTA, codex_api_key_set: true }))
+  await start($)
+  expect((await $.prompt.submit(PROMPT)).context ?? []).toEqual([])
+  await command($, 'auto')
+  expect((await $.tool.call(BASH)).context?.join(' ')).toContain('CODEX_API_KEY')
+  expect((await $.prompt.submit(PROMPT)).context ?? []).toEqual([])
+})
+
+test('a refusal without windows keeps the agent on Claude', async ($, on) => {
+  const world = setup(on)
+  world.quota = processResult(JSON.stringify({ ...QUOTA, windows: [], limit_reached: true }))
+  await start($)
+  expect(await $.tool.call(AGENT)).toEqual(AGENT_RESULT)
+  expect((await command($, 'status')).text).toContain('Codex reported its limit')
+})
 
 test('P1 unknown context keeps the pressure reminder', async ($, on) => {
   const world = setup(on)

@@ -27,7 +27,7 @@ class QuotaTests(CrossfeedCase):
         self.assertEqual(len(result.stdout.splitlines()), 1)
         reading = json.loads(result.stdout)
         self.assertIs(type(reading["age_s"]), int)
-        self.assertEqual(set(reading), {"source", "age_s", "limit_reached", "error", "windows", "app_server_error"})
+        self.assertEqual(set(reading), {"source", "age_s", "limit_reached", "error", "windows", "app_server_error", "codex_api_key_set"})
         return reading
 
     def write_log(self, name="rollout-test.jsonl", age=120, timestamp=True, limits=None):
@@ -46,7 +46,7 @@ class QuotaTests(CrossfeedCase):
 
     def test_app_server_reading(self):
         self.assertEqual(self.quota(), {
-            "source": "app-server", "age_s": 0, "limit_reached": False,
+            "source": "app-server", "age_s": 0, "limit_reached": False, "codex_api_key_set": False,
             "error": None, "windows": [WEEKLY], "app_server_error": None,
         })
 
@@ -176,6 +176,8 @@ class QuotaTests(CrossfeedCase):
         self.assertEqual((result.returncode, result.stdout, result.stderr.decode()),
                          (75, b"", "crossfeed: not started: {}. Do this work yourself.\n".format(reason)))
         record, = load_crossfeed().read_ledger()
+        reading, = record.pop("readings")
+        self.assertEqual((reading["limit"], reading["used_percent"]), ("Codex", 86))
         self.assertEqual(record, {"v": 1, "ts": record["ts"], "type": "stop", "reason": reason,
                                   "codex_weekly": 86, "kind": "subagent", "artifact": None,
                                   "brief_file": None, "dir": str(self.root.resolve()), "until": record["until"],
@@ -314,6 +316,10 @@ class QuotaTests(CrossfeedCase):
                         result = crossfeed.main(["run", "--brief-file", str(brief), "--dir", str(self.root)])
                 self.assertEqual(result, code, stderr.getvalue())
                 self.assertEqual("quota is unknown" in stderr.getvalue(), age < -300)
+                readings = crossfeed.read_ledger()[-1]["readings"]
+                self.assertEqual(readings, [] if age < -300 else [
+                    {"limit": "Codex", "source": "log", "read_at": stamp - age,
+                     "resets_at": reset, "used_percent": percent}])
 
     def test_garbage_lines_are_ignored(self):
         reading = self.quota("garbage")
@@ -416,6 +422,92 @@ class QuotaTests(CrossfeedCase):
         self.assertEqual(reading["source"], "none")
         self.assertEqual(reading["windows"], [])
         self.assertTrue(reading["error"])
+
+    def test_billing_warning_and_flag_never_expose_value(self):
+        marker = "test-only-billing-marker"
+        warning = ("crossfeed: CODEX_API_KEY is set, so Codex may bill this job to that API key "
+                   "instead of your ChatGPT plan. The quota crossfeed checks is the plan's.")
+        for value in (None, "", " \r\n\t", " " + marker + " "):
+            env = dict(self.env)
+            if value is not None:
+                env["CODEX_API_KEY"] = value
+            enabled = bool(value and value.strip())
+            for args, brief in [(["quota"], b""), (["run"], b"job"), (["run", "--json"], b"job"),
+                                (["run", "--json"], b""), (["run"], b"")]:
+                result = run_crossfeed(args, brief, env, self.root)
+                self.assertNotIn(marker, (result.stdout + result.stderr).decode())
+                if args == ["run"]:
+                    self.assertEqual(result.stderr.decode().splitlines().count(warning), int(enabled and bool(brief)))
+                else:
+                    self.assertEqual(result.stderr, b"")
+                    self.assertIs(json.loads(result.stdout)["codex_api_key_set"], enabled)
+        self.assertIs(self.quota("error", CODEX_API_KEY=marker)["codex_api_key_set"], True)
+        stopped = self.run_with_limits({"spendControlReached": True}, CODEX_API_KEY=marker)
+        self.assertEqual(stopped.returncode, 75)
+        self.assertNotIn(b"CODEX_API_KEY", stopped.stderr)
+        for path in self.home.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(marker.encode(), path.read_bytes())
+
+    def test_refusals_override_log_even_without_windows(self):
+        self.write_log(limits={"primary": {"window_minutes": 300, "used_percent": 12}})
+        for fields, allowed in [({"rateLimitReachedType": "primary", "credits": {"unlimited": True}}, True),
+                                ({"spendControlReached": True, "credits": {"hasCredits": True}}, True),
+                                ({"credits": None}, False),
+                                ({"credits": {"hasCredits": 1, "unlimited": "true"}}, False)]:
+            for windows in ({}, LOG_LIMITS):
+                response = {"ordinaryUsageAllowed": allowed, "rateLimits": dict(fields, **windows)}
+                env = {"FAKE_CODEX_QUOTA": json.dumps(response)}
+                reading = self.quota(**env)
+                self.assertEqual((reading["source"], reading["windows"]), ("app-server", [WEEKLY] if windows else []))
+                self.assertIs(reading["limit_reached"], True)
+                result = self.run_with_limits({}, "--json", **env)
+                self.assertEqual(result.returncode, 75)
+                self.assertIsNone(json.loads(result.stdout)["until"])
+                self.assertEqual(load_crossfeed().read_ledger()[-1]["reason"], "Codex reported its limit")
+        for response in ({"ordinaryUsageAllowed": False}, {"ordinaryUsageAllowed": False, "rateLimits": None}):
+            raw = json.dumps(response)
+            self.assertIs(self.quota(FAKE_CODEX_QUOTA=raw)["limit_reached"], True)
+            request = {"contract": 1, "provider": "codex", "host": "test", "brief": "work"}
+            reply = run_crossfeed(["decide"], json.dumps(request).encode(), dict(self.env, FAKE_CODEX_QUOTA=raw))
+            decision = json.loads(reply.stdout)
+            self.assertEqual((decision["action"], decision["until"], decision["codex"]["g"]), ("defer", None, 0))
+
+    def test_fresh_refusal_stands_when_every_window_has_expired(self):
+        expired = {"primary": {"usedPercent": 12, "windowDurationMins": 10080, "resetsAt": time.time() - 86400}}
+        raw = json.dumps({"rateLimits": dict(expired, spendControlReached=True)})
+        self.assertEqual(self.run_with_limits({}, FAKE_CODEX_QUOTA=raw).returncode, 75)
+        request = {"contract": 1, "provider": "codex", "host": "test", "brief": "work"}
+        reply = run_crossfeed(["decide"], json.dumps(request).encode(), dict(self.env, FAKE_CODEX_QUOTA=raw))
+        decision = json.loads(reply.stdout)
+        self.assertEqual((decision["action"], decision["codex"]["stopped"], decision["codex"]["g"]), ("defer", True, 0))
+        log = {"source": "log", "age_s": 0, "limit_reached": True,
+               "windows": [{"minutes": 10080, "used_percent": 12, "resets_at": time.time() - 86400}]}
+        self.assertIsNone(load_crossfeed()._quota_stop(log, 85, time.time())["reason"])
+
+    def test_paid_usage_and_non_boolean_fields_do_not_stop(self):
+        for allowed, credits in [(False, {"unlimited": True}), (False, {"hasCredits": True}),
+                                 (None, None), (0, {}), ("false", None)]:
+            limits = {"credits": credits, "spendControlReached": None if allowed is None else 1,
+                      "rateLimitReachedType": None}
+            response = {"ordinaryUsageAllowed": allowed, "rateLimits": limits}
+            result = self.run_with_limits({}, FAKE_CODEX_QUOTA=json.dumps(response))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            limits.update(LOG_LIMITS)
+            self.assertIs(self.quota(FAKE_CODEX_QUOTA=json.dumps(response))["limit_reached"], False)
+
+    def test_usage_limit_messages(self):
+        cf = load_crossfeed()
+        for message in ["You’ve hit your usage limit.", "Your workspace is out of credits.",
+                        "You hit your spend cap set in your workspace. Increase your spend cap to continue.",
+                        "You hit your spend cap set by the owner of your workspace. Ask an owner to continue.",
+                        "Quota exceeded. Check your plan and billing details.",
+                        *("Your API {} has reached its spend limit.".format(who)
+                          for who in ("key", "project", "organization"))]:
+            self.assertTrue(cf.is_usage_limit(["error: " + message.upper()]), message)
+        for message in ("Disk quota exceeded.", "Review your spend cap.", "API key has expired.",
+                        "Warning if you hit your spend cap, billing alerts will fire."):
+            self.assertFalse(cf.is_usage_limit([message]))
 
     def test_limit_reached_flag(self):
         limits = {"primary": {"usedPercent": 100, "windowDurationMins": 300},

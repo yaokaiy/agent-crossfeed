@@ -15,7 +15,17 @@ class PolicyConformanceTests(unittest.TestCase):
             shed = policy._short_window(case["observed"], case["now"], case["shedPercent"])
             return {"present": shed is not None, "shed": shed}
 
+        def refusal_reason(case):
+            codex = case["codex"]
+            quota = {"source": "app-server", "windows": codex["windows"], "limit_reached": codex["limitReached"],
+                     "age_s": (case["now"] - codex["readAt"]) / 1000, "error": None, "app_server_error": None}
+            reading, retry = policy._codex_admission(quota, case["codexStopPercent"], case["now"] / 1000)
+            self.assertIsNone(retry)
+            self.assertTrue(reading["stopped"])
+            return reading["stopReason"]
+
         rules = {
+            "headroomCause": refusal_reason,
             "fit": lambda c: policy._fit(c.get("description"), c["prompt"]),
             "codexStop": lambda c: policy._codex_stop(c["window"], c["codexStopPercent"], c["now"]),
             "knownHeadroom": lambda c: policy._known_headroom(c["codex"], c["codexStopPercent"], c["now"]),

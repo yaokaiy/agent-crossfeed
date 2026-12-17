@@ -2598,6 +2598,7 @@
     {"fn":"knownHeadroom","input":{"codex":{"windows":[{"minutes":1e+308,"usedPercent":99.999,"resetsAt":1800000000001}],"readAt":1800000000000,"limitReached":false},"codexStopPercent":100,"now":1800000000000},"expected":0.0001},
     {"fn":"knownHeadroom","input":{"codex":{"windows":[{"minutes":1e+308,"usedPercent":100,"resetsAt":1800000000001}],"readAt":1800000000000,"limitReached":false},"codexStopPercent":100,"now":1800000000000},"expected":0},
     {"fn":"knownHeadroom","input":{"codex":null,"codexStopPercent":85,"now":1800000000000},"expected":null},
+    {"fn":"headroomCause","input":{"codex":{"windows":[],"readAt":1800000000000,"limitReached":true},"codexStopPercent":85,"now":1800000000000},"expected":"Codex reported its limit"},
     {"fn":"knownHeadroom","input":{"codex":{"windows":[],"readAt":1800000000000,"limitReached":false},"codexStopPercent":85,"now":1800000000000},"expected":null},
     {"fn":"knownHeadroom","input":{"codex":{"windows":[{"minutes":10080,"usedPercent":80}],"readAt":1800000900001,"limitReached":false},"codexStopPercent":85,"now":1800000000000},"expected":null},
     {"fn":"knownHeadroom","input":{"codex":{"windows":[{"minutes":10080,"usedPercent":80}],"readAt":1800000900000,"limitReached":false},"codexStopPercent":85,"now":1800000000000},"expected":0.25},

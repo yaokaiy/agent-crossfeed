@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { DEFAULTS } from '../../hooks/config.ts'
 import {
-  bucketState, codexStop, decide, familyOf, fit, INITIAL_PRESSURE, knownHeadroom, shortWindow,
+  bucketState, codexStop, decide, familyOf, fit, headroomCause, INITIAL_PRESSURE, knownHeadroom, shortWindow,
 } from '../../hooks/policy.ts'
 
 const now = 1_800_000_000_000
@@ -98,6 +98,8 @@ function codexCases() {
   const short = { minutes: 300, usedPercent: 20 }
   const long = { minutes: 10080, usedPercent: 80 }
   headroom(undefined, 85)
+  const refusal = { windows: [], readAt: now, limitReached: true }
+  add('headroomCause', { codex: refusal, codexStopPercent: 85, now }, headroomCause(refusal, DEFAULTS, now))
   for (const limitReached of [false, true]) {
     headroom({ windows: [], readAt: now, limitReached }, 85)
     for (const age of [-15 * minute - 1, -15 * minute, -15 * minute + 1, 0,

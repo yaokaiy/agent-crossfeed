@@ -1,8 +1,8 @@
 import type { BackgroundState, BackgroundTask as Task } from '../types'
 import type { Config, Mode } from './config'
-import { CODEX_MAX_AGE, FIVE_HOUR_WINDOW_MS, INITIAL_PRESSURE, bucketState, familyOf, subagentFamily, decide, eligible, fit, forecast, headroomCause, knownHeadroom, shortProblem, pressure, shortWindow, spawnOrigin, updatePressure, weeklyWindow } from './policy'
+import { CODEX_MAX_AGE, FIVE_HOUR_WINDOW_MS, INITIAL_PRESSURE, bucketState, familyOf, subagentFamily, decide, eligible, fit, forecast, headroomCause, knownHeadroom, shortProblem, shortWindow, spawnOrigin, updatePressure, weeklyWindow } from './policy'
 import type { AgentCall, ClaudeReading, CodexReading, UsageReading, BucketView, Family, FiveHour, HandOffReason, PressureState, ShortWindow, Spawn, SpawnOrigin, Tier } from './policy'
-import { breakerNotice, contextNotice, limitLines, limitNotice, denyText, dispatchCommand, heredocDelimiter, paceWarning, pressureNotice, reserveNotice, shortWindowStatus, spawnDenial, statusLine, stretchReminder } from './text'
+import { API_KEY_NOTICE, API_KEY_STATUS, breakerNotice, contextNotice, limitLines, limitNotice, denyText, dispatchCommand, heredocDelimiter, paceWarning, pressureNotice, reserveNotice, shortWindowStatus, spawnDenial, statusLine, stretchReminder } from './text'
 
 import type { LimitFact } from './text'
 
@@ -224,7 +224,7 @@ export type Core = {
   usageAge(now: number): number
   setMainModel(model: string | undefined, now: number): void
   measure(reading: ClaudeReading, now: number): void
-  setCodex(reading: CodexReading | undefined, problem?: string, now?: number): void
+  setCodex(reading: CodexReading | undefined, problem?: string, now?: number, apiKeySet?: boolean): void
   setLockout(resetAtMs: number | undefined): void
   codexAge(now: number): number
   needsCodex(call: AgentCall): boolean
@@ -260,6 +260,8 @@ export function createCore(config: Config, script: string, session?: string, sav
   let reading: ClaudeReading = {}
   let codex: CodexReading | undefined
   let codexProblem: string | undefined
+  let apiKeySet = false
+  let apiKeyNotified = false
   let lockoutResetAt: number | undefined
   let lastRecord: DecisionRecord | undefined
   let state = INITIAL_PRESSURE
@@ -323,7 +325,7 @@ export function createCore(config: Config, script: string, session?: string, sav
     const limit = familyFact(mainModel, now)
     const reasons: HandOffReason[] = []
     if (open) {
-      if (reading.fiveHour && pressure(state, reading) >= 0.3) reasons.push('pressure')
+      if (reading.fiveHour && state.p >= 0.3) reasons.push('pressure')
       if (limit) reasons.push('limit')
     }
     return { open, limit, reasons }
@@ -340,7 +342,7 @@ export function createCore(config: Config, script: string, session?: string, sav
       codexPercent: weeklyWindow(codex)?.usedPercent,
       codexAvailable: !!codex?.windows.length,
       codexStale: codex !== undefined && codexAge(now) > CODEX_MAX_AGE,
-      P: pressure(state, reading),
+      P: state.p,
       reserve: (reading.fiveHour?.percentUsed ?? 0) >= 90,
     })
   }
@@ -349,6 +351,10 @@ export function createCore(config: Config, script: string, session?: string, sav
     notifyLimit(now)
     const { open, limit, reasons } = mainLoop(now)
     const queued: Notice[] = []
+    if (mode === 'auto' && apiKeySet && !apiKeyNotified) {
+      queued.push({ text: API_KEY_NOTICE })
+      apiKeyNotified = true
+    }
     if (pendingPressure && reasons.includes('pressure')) {
       queued.push({ text: pendingPressure })
       pendingPressure = undefined
@@ -397,6 +403,7 @@ export function createCore(config: Config, script: string, session?: string, sav
       pendingReserve = undefined
       pressureNotified = false
       reserveNotified = false
+      apiKeyNotified = false
       limitNotified.clear()
       limitNotices = []
       endMessage()
@@ -440,7 +447,7 @@ export function createCore(config: Config, script: string, session?: string, sav
       }
       if (mode === 'off' || !reading.fiveHour) return
       const u = reading.fiveHour.percentUsed
-      const P = pressure(state, reading)
+      const P = state.p
       if (P >= 0.3 && !pressureNotified) {
         pendingPressure = pressureNotice({ u, F: forecast(state, reading, now), P })
       }
@@ -450,9 +457,11 @@ export function createCore(config: Config, script: string, session?: string, sav
       }
     },
 
-    setCodex(nextReading, problem, now = latestNow ?? nextReading?.readAt ?? 0) {
+    setCodex(nextReading, problem, now = latestNow ?? nextReading?.readAt ?? 0, keySet) {
       latestNow = now
       if (nextReading && codex && nextReading.readAt < codex.readAt && codex.readAt - now <= 5 * 60000) return
+      // A failed probe says nothing about the key, so it keeps the last answer.
+      apiKeySet = keySet ?? apiKeySet
       codexProblem = shortProblem(problem ?? nextReading?.problem)
       codex = nextReading === undefined ? undefined : { ...nextReading, problem: codexProblem }
     },
@@ -467,7 +476,7 @@ export function createCore(config: Config, script: string, session?: string, sav
 
     route(call, now) {
       const eligibility = eligible(call, config)
-      const P = pressure(state, reading)
+      const P = state.p
       const family = subagentFamily(call.model, mainModel)
       const limit = family === undefined ? undefined : fact(familyViews(now).get(family))
       const input = routingInput(now)
@@ -587,6 +596,7 @@ export function createCore(config: Config, script: string, session?: string, sav
       })
       return [
         status(now),
+        ...(apiKeySet ? [API_KEY_STATUS] : []),
         ...tiers,
         lastDecision,
         background.describe(state, now),

@@ -49,8 +49,8 @@ Constraints the design works under:
   command, an exit notification, and a capped result.
 - It must not drain the Codex quota the user needs for their own Codex
   work. Hence the headroom rule.
-- A Codex result is a claim. The model is told to check it, and jobs
-  without a recorded check are counted as unchecked.
+- A Codex result is a claim. Claude is told to check it. The report shows
+  how many completed writes have a recorded check.
 - Quota updates must preserve the prompt cache. Live readings go in
   notices and refusals.
 - A hook fault before admission lets the original event continue.
@@ -144,8 +144,8 @@ is not.
   is treated as in any other window. The plugin knows a lockout from the
   session's own rate-limit error and, at session start, from the newest
   lockout in the ledger that has a reset time.
-- Claude's weekly use `w` adds `b = 0.25 * clamp((w - 75) / 15, 0, 1)`.
-  Pressure is `P = max(p, b)`.
+
+Pressure is the five-hour controller's `p`. Weekly use does not change it.
 
 ### 4. Headroom: how much Codex quota is left?
 
@@ -271,9 +271,18 @@ workflow with a known run ID includes instructions for `resumeFromRunId`.
 Claude receives these messages on the next eligible main-loop tool result
 or ordinary prompt. Mode `off` disables this protection.
 
-**Main loop.** A stretch reminder requires steering to be enabled, Codex
+**Main loop.** In auto mode the system prompt asks Claude to decide before
+the first command of every task, without waiting for a reminder. Hand over
+substantial self-contained execution worth a brief and a check. Keep user
+discussion, design, architecture, UX, Claude-only tools, quick commands
+and edits under about 20 lines on Claude. A requested Claude model, reserve
+notice or Codex stop takes precedence. Redirection and hand-off reminders
+require a usable Codex reading. The standing rule stays in the prompt and
+`run` checks quota at launch.
+
+A stretch reminder requires steering to be enabled, Codex
 headroom `g >= 0.5`, and no 5-hour reading at or above 90%. It names
-`pressure` when there is a 5-hour reading and `P >= 0.3`, and `limit`
+`pressure` when there is a 5-hour reading and `p >= 0.3`, and `limit`
 when the main model's family is ahead or full. With neither reason it
 names `context`. It includes a `run --kind task` command.
 
@@ -399,8 +408,12 @@ plugin.
   With no reading or one dated more than five minutes ahead, the quota guard allows the launch to continue through the remaining checks and prints a warning unless `--json` is set.
   A window counts until its reset, or,
   without a reset time, when the reading is at most 15 minutes old.
-  A reported limit stops the launch only with a reading that fresh and at
-  least one counted window. Any counted window of at most 360 minutes
+  A fresh refusal from the app server stops the launch with no known retry
+  time, even if it has no windows or they have all reset. A session log whose
+  windows have all reset does not stop a launch. A reached type or spend control means refusal.
+  So does denied ordinary usage unless the account has credits or unlimited
+  credit. A refusal without windows takes precedence over session logs.
+  Any counted window of at most 360 minutes
   stops the launch at 90% used. Longer windows stop it at the rising stop
   from section 4, `fine(S + (100 - S) * (length - left) / length)` with
   `S` from `--codex-stop`
@@ -421,7 +434,8 @@ plugin.
   An interrupt before job allocation can end `run` without a job record.
 - **Machine-readable output.** `run --json` prints a single object on stdout
   with `id`, `status`, `exit`, `result_path`, capped `result`, and
-  `codex_edited`. A write job also includes `observed` and `head_moved`.
+  `codex_edited`. The boolean `truncated` says whether the preview was cut.
+  Every answer includes `codex_api_key_set`. A write job also includes `observed` and `head_moved`.
   The ledger uses the same edit and comparison fields. Codex's successful
   file-change events supply the edit paths. Paths inside the job directory
   are shown relative to it, preserving the event's filename. A read
@@ -475,6 +489,11 @@ plugin.
   A legacy resume without a recorded model omits the model flag.
   A guard refusal writes a `stop` row with `session`, `kind`, `artifact`,
   `brief_file`, `dir`, `resume_of`, `reason`, `codex_weekly` and `until`.
+  Job and stop rows include `readings` with the limit name, percent used,
+  reset and read times in epoch seconds, and source. They take the longest
+  Codex window over six hours from the guard and Claude's weekly and model
+  windows from the existing usage cache, even if old. No probe or lock is
+  needed. Readings over five minutes in the future are skipped.
   A review that reaches the limit after launch gets a job row with status `limit`. The
   plugin records each stretch reminder's session, reasons, calls, context size and
   sequence, and each context notice's session, threshold and context size. At the
@@ -484,6 +503,11 @@ plugin.
 - **Claude usage.** `claude-usage` reads model-scoped weekly limits as
   section 5 says. It finds Claude Code through `$CROSSFEED_CLAUDE`, then
   `PATH`, then `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
+- **Billing.** When `CODEX_API_KEY` is nonblank, Codex may bill jobs to that
+  key even though the app server checks plan quota. `quota` reports only the boolean
+  `codex_api_key_set`. Text runs warn before launch. In auto mode Claude
+  gets one billing notice per conversation, first at the next prompt or
+  tool result, even without quota data. `/crossfeed status` also warns.
 - **Quota.** `quota` asks `codex app-server` for the account's rate limits,
   with no model turn. If that fails it reads the last rate-limit event in
   the newest 8 Codex session logs and reports its age and the app server's
@@ -725,6 +749,11 @@ the original event continue.
 
 `/crossfeed report` shows, for the last 7 days:
 
+- **weekly limits** show the last reading per window for each limit.
+  This is a lower bound on usage. A window can reset early. The report
+  orders readings by read time and groups consecutive reset times within
+  one hour. It skips missing resets, readings taken after
+  their own reset and windows last read before the cutoff.
 - **lockouts**: turns that ended with a rate-limit error while the last
   five-hour reading was 95% or more, and the time from each to its window's
   reset. This is the time the window stayed closed, an upper bound on time
@@ -733,8 +762,10 @@ the original event continue.
   each thread's tokens once across resumes. Each job adds only the increase
   over the highest total recorded earlier, even before the reporting period.
 - **first-delivery checks** shows how many jobs passed their first check
-  out of all jobs checked, by kind. The report skips checks with exit 126
-  or 127. Jobs with no remaining check count as unchecked across all kinds.
+  out of completed jobs checked, by kind. Checks after unfinished jobs
+  appear separately. Checks with exit 126 or 127 are skipped.
+- **completed write jobs with a check** gives the number checked out of
+  completed writes by kind.
 - **subagent calls** counts ineligible calls, hand-offs to Codex and eligible
   calls that stayed on Claude, including calls another hook later refused.
   For `run`, the report considers fresh `subagent` jobs in start order.
@@ -745,14 +776,13 @@ the original event continue.
 - **agent starts** by origin and outcome, and **breaker stops**. These counts are unavailable until background events have been recorded.
 - **read job results used** groups successful read jobs by kind and shows
   their latest rating (`yes`, `partly` or `no`) or counts them as unrated.
-- **jobs handed off by cause** counts fresh jobs labeled `limit`, `account-week` or `codex-surplus`. Other cause values remain in the ledger.
 - **jobs by model** counts all recorded jobs, including resumes. A missing
   model name counts under `Codex default`. Each model in the window also
   shows the earliest UTC start date of any fresh `auto` job on that model,
   even before the window, if one exists.
 - **launches stopped at the Codex stop** counts pre-launch guard refusals
   by kind. These launches have no job record.
-- **nudges** counts historical balance notices, stretch reminders and context notices.
+- **nudges** counts stretch reminders and context notices.
 - **stretch reminders followed by a fresh Codex job from the same session within 10 minutes**
   shows how many delivered stretch reminders had a matching job, out of all
   stretch reminders in the period. It compares the reminder time to the job's
@@ -794,8 +824,9 @@ reminder even if the coordinator was already planning to launch it.
 - A Codex job starts with none of the conversation. A thin brief gives a
   poor result.
 - Claude's reading comes from its last API response and Codex's from its
-  app server, with a session-log fallback. Unknown Codex headroom blocks
-  the Claude Code plugin's hand-offs. Standalone `run` proceeds on unknown quota.
+  app server, with a session-log fallback. Unknown Codex headroom prevents
+  redirection and hand-off reminders. The standing rule still applies.
+  `run` proceeds on unknown quota.
 - The breaker acts on this conversation's registered tasks. Claude Code
   exposes no admission event for some forked skills. Usage reports can
   lag behind requests already in flight.

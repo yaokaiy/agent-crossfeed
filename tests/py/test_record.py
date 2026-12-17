@@ -63,6 +63,8 @@ class RecordTests(CrossfeedCase):
             json.dumps(dict(BREAKER, task_id="")).encode(),
             json.dumps(dict(BREAKER, reason="\ud800")).encode(),
             json.dumps(dict(NUDGE, kind="invalid")).encode(),
+            json.dumps(dict(NUDGE, kind="balance-on")).encode(),
+            json.dumps(dict(NUDGE, kind="balance-off")).encode(),
             b'{"type":"nudge","extra":NaN}',
         ]
         valid = json.dumps(NUDGE).encode()
@@ -123,4 +125,4 @@ class RecordTests(CrossfeedCase):
         self.assertEqual([{k: v for k, v in row.items() if k not in ("ts", "v")} for row in rows], good)
         report = run_crossfeed(["report"], env=self.env)
         self.assertEqual(report.returncode, 0, report.stderr)
-        self.assertIn("nudges: balance on 0, balance off 0, stretch 3, context 1", report.stdout.decode().splitlines())
+        self.assertIn("nudges: stretch 3, context 1", report.stdout.decode().splitlines())

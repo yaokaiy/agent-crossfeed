@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import { DEFAULTS } from '../../hooks/config'
-import { INITIAL_PRESSURE, codexStop, decide, forecast, knownHeadroom, headroomCause, pressure, shortWindow, updatePressure } from '../../hooks/policy'
+import { INITIAL_PRESSURE, codexStop, decide, forecast, knownHeadroom, headroomCause, shortWindow, updatePressure } from '../../hooks/policy'
 import type { ClaudeReading, CodexReading, PressureState, Tier } from '../../hooks/policy'
 
 const BASE = 1794902400000
@@ -170,14 +170,6 @@ test('missing reset preserves established pressure and forecast needs sufficient
   expect(forecast(next, noReset, BASE + 25 * MINUTE)).toBe(undefined)
   expect(forecast(next, {}, BASE + 25 * MINUTE)).toBe(undefined)
   expect(forecast(INITIAL_PRESSURE, reading(0), BASE)).toBe(undefined)
-})
-
-test('weekly pressure is bounded and combines with five-hour pressure by maximum', async () => {
-  for (const [percentUsed, expected] of [[90, 0.25], [75, 0], [60, 0], [130, 0.25]] as const) {
-    expect(pressure(INITIAL_PRESSURE, { sevenDay: { percentUsed } })).toBe(expected)
-  }
-  expect(pressure({ ...INITIAL_PRESSURE, p: 0.5 }, { sevenDay: { percentUsed: 90 } })).toBe(0.5)
-  expect(pressure(INITIAL_PRESSURE, {})).toBe(0)
 })
 
 test('headroom rejects unknown, empty, exhausted and stale readings', async () => {

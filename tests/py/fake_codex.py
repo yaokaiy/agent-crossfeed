@@ -67,6 +67,9 @@ def app_server():
             if mode == "logged-out":
                 reply({"id": 2, "error": {"code": -32000, "message": "Not logged in"}})
                 continue
+            if "FAKE_CODEX_QUOTA" in os.environ:
+                reply({"id": 2, "result": json.loads(os.environ["FAKE_CODEX_QUOTA"])})
+                continue
             if mode == "unknown":
                 reply({"id": 2, "result": {"futureRateLimits": {}}})
                 continue
@@ -221,6 +224,8 @@ def execute():
         result.write_bytes(brief)
     elif mode == "big":
         result.write_text("line of result\n" * 10000, encoding="utf-8")
+    elif mode == "one-line":
+        result.write_bytes(b"x" * 8193)
     elif mode == "boundary":
         result.write_bytes(b"x" * 8192)
     elif mode == "unicode-result":

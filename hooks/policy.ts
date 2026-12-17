@@ -180,11 +180,6 @@ export function forecast(state: PressureState, reading: ClaudeReading, now: numb
   return u + r * Math.max(0, (resetsAt - now) / MINUTE)
 }
 
-export function pressure(state: PressureState, reading: ClaudeReading): number {
-  const w = reading.sevenDay?.percentUsed ?? 0
-  return Math.max(state.p, 0.25 * clamp((w - 75) / 15, 0, 1))
-}
-
 function currentWindows(codex: CodexReading, now: number): CodexWindow[] {
   return codex.windows.filter(window => window.resetsAt === undefined || now < window.resetsAt)
 }

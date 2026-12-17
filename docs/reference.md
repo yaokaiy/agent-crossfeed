@@ -7,7 +7,7 @@ Setup and everyday use are in the [README](../README.md). This page covers the c
 | Command | Effect |
 | --- | --- |
 | `/crossfeed` or `/crossfeed status` | Claude and Codex usage, Codex headroom, pressure, the five-hour short-window state, tier decisions and the last subagent decision |
-| `/crossfeed report` | Summarizes the past seven days of five-hour lockouts, routing decisions, jobs, checks, read-result ratings, notices, agent starts and breaker outcomes. |
+| `/crossfeed report` | Shows the latest usage in each weekly window and summarizes the past seven days of five-hour lockouts, routing decisions, jobs, checks, read-result ratings, notices, agent starts and breaker outcomes. |
 | `/crossfeed auto` | back to the default (this session) |
 | `/crossfeed off` | stop steering, keep the record (this session) |
 
@@ -33,8 +33,11 @@ unknown size it is stretchCalls. A reminder requires enabled steering, Codex hea
 ## Status line
 
 When Codex's quota cannot be read the status line says `codex unavailable`,
-and a reading older than 15 minutes is marked `stale`. Nothing is handed
-off in either state. A model limit appears in the status line, as
+and a reading older than 15 minutes is marked `stale`. Both states prevent
+subagent redirection and hand-off reminders. In `auto`, the system prompt
+still asks Claude to decide before the first command on each task whether
+to hand off substantial work worth a brief and a check. `run` checks quota
+at launch. A model limit appears in the status line, as
 `fable wk 62% ahead` for example, when your main loop runs on that model or
 the limit is ahead or used up. The status line also shows account-wide seven-day usage.
 
@@ -58,6 +61,8 @@ paths named in the brief, and forbids pushing, committing, posting, or
 printing secrets. Ordinary runs request an answer of at most 40 lines.
 `run --json` asks Codex to use the brief's answer format. The command
 saves the full result in `result.md` and returns a capped preview.
+`truncated` is true when the preview was cut. A single line longer than
+8 KiB at the start of the result leaves an empty preview.
 Every job reports `codex_edited` from Codex's completed file-change
 events. Read jobs take no workspace snapshot. Their edit warning uses
 those events, which do not cover edits made through shell commands.
@@ -155,14 +160,25 @@ The default timeout is 30 minutes. It covers Codex execution after the quota che
 If Codex never started, `run --json` returns the reason. An interrupted JSON job records its thread
 ID if Codex reported it, even during the final workspace snapshot.
 
+If `CODEX_API_KEY` is set to a nonblank value, Codex may bill the job
+to that key. Crossfeed checks your ChatGPT plan quota. `quota` and
+`run --json` include the boolean `codex_api_key_set`, even on an unknown
+reading or a refused launch. Text runs warn on stderr before starting.
+In `auto`, Claude gets one billing notice per conversation, even when
+quota is unknown. You can also see the warning in `/crossfeed status`.
+
 Before starting or resuming a job, `run` checks Codex's quota. A window
 of 6 hours or less stops the launch at 90%. A longer window stops it at
 `--codex-stop PERCENT` (default 85, greater than 0 and at most 100) when
 the window starts, rising with the time elapsed to 100% at its reset.
 The plugin includes the flag in its commands for a nondefault stop.
 A window counts until its reset. Without a reset it counts only on a
-reading at most 15 minutes old. A reported limit also stops the launch on
-a reading that fresh with a counted window. With no reading or one dated more than five minutes ahead, the quota guard allows the launch to continue through the remaining checks and prints a warning unless `--json` is set.
+reading at most 15 minutes old. A fresh refusal from Codex's app
+server stops the launch even when it reports no current windows. It gives
+no retry time and takes precedence over old session logs. A reached limit or spend control is a refusal.
+If ordinary usage is denied, available or unlimited credits still allow
+work unless one of those limits applies. A session log whose windows have
+all reset never stops a launch. With no reading or one dated more than five minutes ahead, the quota guard allows the launch to continue through the remaining checks and prints a warning unless `--json` is set.
 
 If the guard refuses a review, report the work as unreviewed. The same
 instruction applies if Codex starts the review and then reports its usage limit.
@@ -221,14 +237,33 @@ is created. Alongside `v`, `type` and `ts`, it records `session`, `kind`, `artif
 `codex_weekly` is the usage percentage of the longest counted window over six hours,
 or null. `until` uses the same units and null value as the JSON response.
 
-For fresh jobs, `report` counts the three historical cause values `limit`, `account-week` and `codex-surplus`. Other cause values remain in the job ledger. Its “jobs by model” line includes resumes
+Job and stop rows also store `readings`. Each entry has `limit`, `used_percent`,
+`resets_at` (epoch seconds or null), `read_at` (epoch seconds) and `source`.
+Codex supplies its longest window over six hours from the launch check
+(`app-server` or `log`). Claude's seven-day and model figures come from
+`claude-usage.json` (source `usage`). The cache can be old. Launches never
+wait for a cache lock or start a Claude probe.
+
+The report opens with the last reading for each weekly window. It is a
+lower bound on usage. A window can reset early. The report groups readings
+in time order when consecutive reset times are within an hour. It skips
+unknown resets, readings taken after their own reset and windows last read
+before the report period.
+`report --json` lists the percent and both timestamps in `weekly_limits`
+under `Codex`, `Claude 7-day` and any observed Claude model labels.
+
+For each kind, `writes` counts completed writes and how many had a check.
+The `by_kind` job count includes all outcomes. Its `checked` and `passed`
+counts use the first valid check on completed jobs only. `unfinished_checks`
+counts first checks on other jobs separately, including timeouts.
+
+`run --cause` still records the cause on the job. The report's “jobs by model” line includes resumes
 and groups jobs without a recorded model name under “Codex default.”
 For each model in the window with a fresh `auto` job anywhere in the ledger,
 “auto since” gives the earliest such job's UTC start date. `report --json`
 maps these models to `YYYY-MM-DD` dates in `model_auto_since` and keeps
 counts in `by_model`.
-The report groups first-check results, successful read jobs' latest `used` ratings
-and stopped launches by job kind.
+The report also groups successful read jobs' latest `used` ratings and stopped launches by kind.
 For the hand-off `run` count, the report takes fresh `subagent` jobs that
 have ended, in start order. Each matches the newest unmatched hand-off with
 the same session ID at or before the job's start, if there is one.
@@ -359,9 +394,10 @@ To remove it: `claude plugin uninstall agent-crossfeed@agent-crossfeed`.
   rating, lockout, nudge, stopped launch, agent start, breaker outcome and `decide` decision, the saved briefs, each job's brief,
   event log (`events.jsonl`), error log (`stderr.log`), state
   (`state.json`) and result (`result.md`), a cache of Claude usage readings
-  (`claude-usage.json`). The dispatcher
-  creates its files so only you can
-  read them. A check is recorded by program name,
+  (`claude-usage.json`). Job and stop rows include weekly quota readings.
+  Crossfeed reports only whether `CODEX_API_KEY` is set. It stores raw Codex
+  events and diagnostics, which may contain sensitive information. The
+  dispatcher creates its files so only you can read them. A check is recorded by program name,
   without its arguments. Claude Code separately stores registered task IDs,
   agent lineage and the breaker cutoff in this conversation's plugin state.
 

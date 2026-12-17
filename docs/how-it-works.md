@@ -35,6 +35,12 @@ flowchart TD
 
 ## How it routes
 
+In `auto`, crossfeed asks Claude to decide before the first command of each
+task whether to hand off substantial work worth a brief and a check.
+It need not wait for a reminder. Quick commands, small edits, design,
+user discussion and work requiring Claude-only tools stay with Claude.
+A requested Claude model, reserve notice or Codex stop takes precedence.
+
 Design and front-end judgment keywords select tier C and keep an eligible call on Claude.
 Other eligible briefs fall in tier B, including research, review and implementation
 with or without a check command. In `auto`, these calls move whenever Codex has positive headroom.
@@ -42,7 +48,15 @@ with or without a check command. In `auto`, these calls move whenever Codex has 
 Codex windows of six hours or less stop hand-offs at 90% usage. For a longer window
 the stop rises from `codexStopPercent` (default 85%) to 100% as the reset approaches.
 Without a reset time, the configured percentage applies. Crossfeed uses the tightest
-current window. A missing or stale Codex reading keeps the call on Claude.
+current window. A missing or stale Codex reading keeps the subagent call on Claude
+and suppresses hand-off reminders. The task-start rule stays in the prompt.
+`run` checks quota again and proceeds if it is unknown. An explicit refusal
+can stop a launch even without windows. Available or unlimited credits
+can cover denied ordinary usage unless Codex reports a limit or spend cap.
+
+When `CODEX_API_KEY` is nonblank, Codex may bill that key while crossfeed
+checks plan quota. Claude gets one warning per conversation
+in `auto`. You can see it in `/crossfeed status`.
 
 By default a call is considered when it names no
 agent type or one of the general-purpose types (the `eligibleTypes`
@@ -106,7 +120,10 @@ result or ordinary prompt. Mode `off` disables this protection.
   readings it rested on, and of every finished job: how long it took, the
   Codex token count it reported, and, when recorded, whether its check
   passed or its result was used. `/crossfeed report` sums up the last 7
-  days, including the lockouts it saw.
+  days, including the lockouts it saw. It opens with the last reading in
+  each weekly window, a lower bound on use. A window can reset early.
+  The report shows how many completed writes had a check. First-check
+  results for completed and unfinished jobs appear separately.
 - A hook fault before admission lets the original call proceed.
 - A small footprint: no daemon, no database, no MCP server. The dispatcher
   is one Python file that uses only the standard library, and it also works
@@ -149,7 +166,7 @@ yet.
   is not in yet (see [Measured so far](#measured-so-far)), and what the
   hand-offs themselves cost in Claude usage has not been measured.
 - Fit uses keywords drawn from published benchmarks and one practitioner's routing rules.
-  It can misclassify a brief. The report groups first checks and result ratings by job kind.
+  It can misclassify a brief. The report groups completed jobs’ first checks and result ratings by job kind.
 - Orca routing covers local starts on default accounts. Parallel workers can share a quota reading.
   A Claude worker using its default model can encounter a family limit the prefix could not see.
   See the [Orca rules](design.md#orca-worker-starts).

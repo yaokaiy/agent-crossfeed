@@ -24,13 +24,20 @@ the Codex CLI while Codex has headroom.
   and gives Claude one command that runs the same brief on Codex; Claude is
   told to check what comes back.
 
-Crossfeed makes the hand-off decision as each subagent starts, so you can keep working in the same conversation. [How it works](docs/how-it-works.md) explains the routing rules and what has been measured so far.
+In `auto`, Claude is asked to decide before its first command on each task
+whether to hand off substantial work worth a brief and a check. It need
+not wait for a reminder. Crossfeed evaluates each main-loop subagent call
+and checks quota at launch. [How it works](docs/how-it-works.md) explains the routing rules and what has been measured so far.
 
 ## Quick start
 
 You need [Claude Code](https://code.claude.com/docs) 2.1.325 or later on a
 subscription plan, the Codex CLI 0.167 or later (logged in with
 `codex login`), Python 3.9 or later, and git. macOS and Linux are supported.
+
+If `CODEX_API_KEY` is nonblank, Codex may bill that key even though
+crossfeed checks your ChatGPT plan quota. Crossfeed warns Claude once per
+conversation in `auto` and shows the warning in `/crossfeed status`.
 
 At the prompt of a Claude Code terminal session:
 
@@ -110,6 +117,10 @@ For model selection and how to request or resume an acceptance review, see the [
 
 ## Commands and options
 
+The report starts with the last reading in each weekly window. This is a
+lower bound on usage. A window can reset early. The report also shows how
+many completed writes had a check and separates checks after unfinished jobs.
+
 Use `/crossfeed status` to check routing, `/crossfeed report` for the past seven days, and `/crossfeed off` to pause steering for this session. See the [commands](docs/reference.md#commands) and [configuration options](docs/reference.md#options) for details.
 
 ## Orca workers
@@ -137,7 +148,7 @@ Version 0.8.1 is an early release.
 - Hand-offs aim to make lockouts rarer and later. A before and after count
   is not in yet (see [Measured so far](docs/how-it-works.md#measured-so-far)), and what the
   hand-offs themselves cost in Claude usage has not been measured.
-- Fit uses keywords and can misclassify a brief. `/crossfeed report` shows first-check results by job kind.
+- Fit uses keywords and can misclassify a brief. `/crossfeed report` shows first-check results for completed jobs by kind.
 - Orca routing covers local workers on default accounts. Other starts pass through to Orca.
 - In a very heavy window only part of the usage can move, so a lockout can
   still happen.

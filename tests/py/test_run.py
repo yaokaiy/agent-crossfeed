@@ -276,6 +276,42 @@ class RunTests(CrossfeedCase):
     def job_dir(self):
         return self.home / "jobs" / self.records()[-1]["id"]
 
+    def test_launch_readings_use_stale_cache_without_a_probe_or_lock(self):
+        path = self.home / "claude-usage.json"
+        log = self.root / "claude.log"
+        now = int(time.time())
+        old = now - 10 * 86400
+        model = {"label": "Opus", "family": "opus", "used_percent": 0, "resets_at": None}
+        cache = {"read_at": old, "result": {"source": "usage", "error": None, "buckets": [model]},
+                 "admission": {"status": "read", "fiveHour": {"status": "absent"},
+                               "sevenDay": {"status": "read", "percentUsed": 42, "resetsAt": (old + 3000) * 1000}}}
+        week = {"limit": "Claude 7-day", "read_at": old, "used_percent": 42,
+                "resets_at": old + 3000, "source": "usage"}
+        opus = {"limit": "Claude Opus", "read_at": old, "used_percent": 0, "resets_at": None, "source": "usage"}
+        for data, expected in [(None, []), ("{", []), ([], []), (dict(cache, read_at=now + 600), []),
+                               (cache, [week, opus]), (dict(cache, admission=None), [opus]),
+                               (dict(cache, result=[]), [week]),
+                               (dict(cache, result=dict(cache["result"], buckets=[None, model])), [week, opus])]:
+            if data is not None:
+                path.write_text(data if isinstance(data, str) else json.dumps(data))
+            result = self.run_job(FAKE_CLAUDE_LOG=str(log))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            codex, *claude = self.records()[-1]["readings"]
+            self.assertEqual(codex["source"], "app-server")
+            self.assertCountEqual(claude, expected)
+        path.write_text(json.dumps(cache))
+        limits = {"primary": {"usedPercent": 90, "windowDurationMins": 1440},
+                  "secondary": {"usedPercent": 0, "windowDurationMins": 10080}}
+        self.assertEqual(self.run_job(FAKE_CODEX_RATE_LIMITS=json.dumps(limits)).returncode, 75)
+        stop = self.records()[-1]
+        self.assertEqual(stop["codex_weekly"], 0)
+        codex, *claude = stop["readings"]
+        self.assertEqual(codex, {"limit": "Codex", "read_at": codex["read_at"], "source": "app-server",
+                                 "used_percent": 0, "resets_at": None})
+        self.assertCountEqual(claude, [week, opus])
+        self.assertFalse(log.exists())
+        self.assertFalse((self.home / "claude-usage.lock").exists())
+
     def test_ok_job(self):
         result = self.run_job(["--kind", "subagent", "--session", "session-1"])
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -284,7 +320,7 @@ class RunTests(CrossfeedCase):
         self.assertEqual(set(record), {
             "v", "type", "ts", "id", "session", "kind", "dir", "write", "sandbox", "worktree",
             "effort", "model", "model_source", "effort_source", "stakes", "owner_ok", "cause", "started", "wall_s", "status", "exit", "tokens", "codex_thread",
-            "codex_edited", "resume_of", "brief_file", "artifact", "round", "role_file", "output_schema",
+            "readings", "codex_edited", "resume_of", "brief_file", "artifact", "round", "role_file", "output_schema",
         })
         self.assertEqual(record["type"], "job")
         self.assertEqual(record["status"], "done")
@@ -744,7 +780,7 @@ class RunTests(CrossfeedCase):
                     if output_args:
                         self.assertEqual(json.loads(stdout), {
                             "id": record["id"], "status": "interrupted", "exit": 130,
-                            "result_path": str(self.job_dir() / "result.md"), "result": "", "codex_edited": [],
+                            "result_path": str(self.job_dir() / "result.md"), "result": "", "codex_edited": [], "codex_api_key_set": False, "truncated": False,
                         })
                     state = json.loads((self.job_dir() / "state.json").read_text())
                     self.assertEqual((state["status"], state["exit"]), ("interrupted", 130))
@@ -788,7 +824,7 @@ class RunTests(CrossfeedCase):
         self.assertNotIn(b"never-created", result.stderr)
 
     def test_json_done_preserves_unicode_and_caps_result(self):
-        for mode in ("unicode-result", "big", "boundary"):
+        for mode in ("unicode-result", "big", "boundary", "one-line"):
             with self.subTest(mode=mode):
                 result = self.run_job(["--json"], mode=mode)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -797,10 +833,11 @@ class RunTests(CrossfeedCase):
                 record = self.records()[-1]
                 path = self.home / "jobs" / record["id"] / "result.md"
                 expected = {"unicode-result": "\ufeff检查 naïve\n下一行\n", "big": "line of result\n" * 60,
-                            "boundary": ""}[mode]
+                            "boundary": "", "one-line": ""}[mode]
                 self.assertEqual(data, {"id": record["id"], "status": "done", "exit": 0,
                                         "result_path": str(path), "result": expected,
-                                        "codex_edited": []})
+                                        "codex_edited": [], "codex_api_key_set": False,
+                                        "truncated": mode != "unicode-result"})
                 self.assertEqual(result.stderr, b"")
                 if mode == "unicode-result":
                     self.assertEqual(path.read_bytes(), "\ufeff检查 naïve\r\n下一行\r\n".encode("utf-8"))
@@ -864,7 +901,7 @@ class RunTests(CrossfeedCase):
                 path = self.home / "jobs" / record["id"] / "result.md"
                 self.assertEqual(json.loads(result.stdout), {
                     "id": record["id"], "status": status, "exit": code, "result_path": str(path), "result": "",
-                    "codex_edited": [],
+                    "codex_edited": [], "codex_api_key_set": False, "truncated": False,
                 })
                 self.assertEqual(result.stderr, b"")
 
@@ -880,7 +917,7 @@ class RunTests(CrossfeedCase):
                     self.assertIsNone(data.pop("until"))
                 self.assertEqual(data, {
                     "id": None, "status": "not-started", "exit": code, "result_path": None, "result": "",
-                    "codex_edited": [],
+                    "codex_edited": [], "codex_api_key_set": False, "truncated": False,
                 })
                 self.assertEqual(result.stderr, b"")
         self.assertFalse((self.home / "jobs").exists())

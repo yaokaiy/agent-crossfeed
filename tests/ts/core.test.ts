@@ -42,6 +42,44 @@ function cleanStatus(core: Core, now = BASE): void {
   expect(core.describe(now).includes('\n')).toBe(true)
 }
 
+test('a failed probe keeps the last billing answer and a new answer replaces it', async () => {
+  const core = createCore(DEFAULTS, SCRIPT)
+  const warned = () => core.describe(BASE).includes('CODEX_API_KEY')
+  core.setCodex(undefined, 'quota probe exited with code 1', BASE)
+  expect(warned()).toBe(false)
+  core.setCodex(codex(), undefined, BASE, true)
+  core.setCodex(undefined, 'quota probe exited with code 1', BASE)
+  expect(warned()).toBe(true)
+  core.setCodex(codex(), undefined, BASE, false)
+  expect(warned()).toBe(false)
+})
+
+test('billing notice comes first, once per conversation, even without quota', async () => {
+  const core = createCore(DEFAULTS, SCRIPT)
+  const warning = 'crossfeed: CODEX_API_KEY is set. Codex jobs may be billed to that API key instead of the ChatGPT plan whose quota crossfeed shows. Tell the user before the first hand-off in this conversation.'
+  const line = core.status(BASE)
+  core.setCodex(undefined, undefined, BASE, true)
+  expect(core.status(BASE)).toBe(line)
+  expect(core.describe(BASE).split('\n').filter(s => s.includes('CODEX_API_KEY')).length).toBe(1)
+  measure(core, 95)
+  const first = core.userPrompt(BASE)
+  expect(first.length).toBe(2)
+  expect(first[0]?.text).toBe(warning)
+  core.setCodex(codex(), undefined, BASE, true)
+  expect(core.takeNotices(BASE)).toEqual([])
+  core.newConversation('second')
+  expect(core.takeNotices(BASE)).toEqual([{ text: warning }])
+  core.setMode('off')
+  core.newConversation('third')
+  expect(core.userPrompt(BASE)).toEqual([])
+})
+
+test('weekly use alone leaves controller pressure at zero', async () => {
+  const core = createCore(DEFAULTS, SCRIPT)
+  core.measure({ sevenDay: { percentUsed: 99 } }, BASE)
+  expect(core.status(BASE).endsWith('pressure 0')).toBe(true)
+})
+
 test('the breaker replaces an undated cutoff when a later reading establishes a new window', async () => {
   for (const [now, resetsAt] of [[BASE + 60 * MINUTE, RESET + 60 * MINUTE], [RESET + MINUTE, undefined]] as const) {
     const core = createCore(DEFAULTS, SCRIPT)
